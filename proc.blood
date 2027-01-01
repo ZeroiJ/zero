@@ -1,0 +1,189 @@
+namespace zero_core
+
+pub struct SubprocResult {
+    pub exit_code: i64,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub duration_ms: i64,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+fn exit_to_code(ex: std.sys.Exit) -> i64 {
+    match ex {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128 + number.to_i64(),
+        .Unknown => -1,
+    }
+}
+
+fn write_log_chunk(log_fd: Option<std.os.Fd>, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
+    if bytes.is_empty() {
+        return
+    }
+    match log_fd {
+        .Some(fd) => {
+            std.sys.Fs.write_all(fd, bytes) catch {
+                e => std.sys.Stdio.eprintln("warn: failed to write log chunk: ${e.path}"),
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Run a subprocess with wall-clock timeout, own process group kill on timeout,
+/// safe pipe draining, and optional combined streaming log file.
+pub fn run_proc(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Option<Vec<str>>,
+    timeout_sec: u64,
+    log_path: str,
+    merge_stderr: bool,
+) -> SubprocResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let start_ms = now_ms()
+    let owned_args = Vec.with_capacity<str>(args.len())
+    for a in args {
+        owned_args.push(a.clone())
+    }
+    let owned_env: Option<Vec<str>> = match env {
+        .Some(xs) => {
+            let cp = Vec.with_capacity<str>(xs.len())
+            for x in xs {
+                cp.push(x.clone())
+            }
+            .Some(cp)
+        },
+        .None => .None,
+    }
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: owned_args,
+        cwd: cwd.clone(),
+        env: owned_env,
+        stdout: .Capture,
+        stderr: if merge_stderr { .MergeStdout } else { .Capture },
+        timeout_ns: 0,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: if merge_stderr { .MergeStdout } else { .Capture },
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => fail env_err("failed to spawn '$program': ${e.path}"),
+    }
+
+    let deadline_ms = if timeout_sec > 0 { start_ms + timeout_sec.to_i64() * 1000 } else { 0 }
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let log_fd: Option<std.os.Fd> = if !log_path.is_empty() {
+        match try std.sys.Fs.open(log_path, .Truncate) {
+            .Ok(fd) => .Some(move fd),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    // Drain incrementally with short waits to avoid pipe deadlocks and enforce wall timeouts.
+    let done_out = false
+    let done_err = merge_stderr
+    let timed_out = false
+    let exited: Option<std.sys.Exit> = .None
+    let slice_ns: u64 = 50000000
+
+    loop {
+        if deadline_ms > 0 && now_ms() >= deadline_ms {
+            timed_out = true
+            break
+        }
+        if !done_out {
+            chunk.clear()
+            match try child.read_stdout_within(mut chunk, slice_ns) {
+                .Ok(0) => { done_out = true },
+                .Ok(_) => {
+                    out_buf.push_bytes(chunk.view_of())
+                    write_log_chunk(log_fd, chunk.view_of())
+                },
+                .Err(std.sys.IoError { kind: .TimedOut, .. }) => (),
+                .Err(_) => { done_out = true },
+            }
+        }
+        if !done_err {
+            chunk.clear()
+            match try child.read_stderr_within(mut chunk, 10000000) {
+                .Ok(0) => { done_err = true },
+                .Ok(_) => {
+                    err_buf.push_bytes(chunk.view_of())
+                    write_log_chunk(log_fd, chunk.view_of())
+                },
+                .Err(std.sys.IoError { kind: .TimedOut, .. }) => (),
+                .Err(_) => { done_err = true },
+            }
+        }
+        if exited is .None {
+            match try child.wait_within(10000000) {
+                .Ok(.Some(ex)) => { exited = .Some(ex) },
+                .Ok(.None) => (),
+                .Err(_) => { break },
+            }
+        }
+        if exited is .Some(_) && done_out && done_err {
+            break
+        }
+    }
+
+    let exit_code: i64 = if timed_out {
+        child.abort()
+        -1
+    } else {
+        match exited {
+            .Some(ex) => {
+                // Close cleanly to reap any remaining descriptor state.
+                let _ = child.close_exit() catch { std.sys.IoError { .. } => ex }
+                exit_to_code(ex)
+            },
+            .None => {
+                let ex = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+                exit_to_code(ex)
+            },
+        }
+    }
+
+    match move log_fd {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => (),
+    }
+
+    let stdout = std.text.from_utf8_lossy(out_buf.view_of())
+    let stderr = std.text.from_utf8_lossy(err_buf.view_of())
+    let dur = now_ms() - start_ms
+    SubprocResult {
+        exit_code: exit_code,
+        timed_out: timed_out,
+        cancelled: false,
+        duration_ms: if dur < 0 { 0 } else { dur },
+        stdout: stdout,
+        stderr: stderr,
+    }
+}
+
+/// Best-effort process group kill (used during boot recovery and cancel).
+pub fn kill_pgid_best_effort(pid: i64) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if pid <= 0 {
+        return
+    }
+    let args = Vec.new<str>()
+    args.push("-TERM")
+    args.push("-$pid")
+    let _ = run_proc("kill", args, "", .None, 5, "", false) catch {
+        e => {
+            std.sys.Stdio.eprintln("warn: kill -$pid failed: ${e.msg}")
+            SubprocResult { exit_code: -1, timed_out: false, cancelled: false, duration_ms: 0, stdout: "", stderr: "" }
+        },
+    }
+}

@@ -1,0 +1,87 @@
+namespace zero_core
+
+pub struct EtchClient {
+    pub bin: str,
+    pub db_path: str,
+}
+
+pub fn default_etch_client() -> EtchClient needs { std.sys.Env } {
+    let bin = match std.sys.Env.var("ZERO_ETCH_BIN") {
+        .Some(b) if !b.is_empty() => b,
+        _ => "etch",
+    }
+    let db_path = match std.sys.Env.var("ZERO_ETCH_DB") {
+        .Some(p) if !p.is_empty() => p,
+        _ => "",
+    }
+    EtchClient { bin: bin, db_path: db_path }
+}
+
+fn push_common_etch_flags(mut args: Vec<str>, client: EtchClient, repo_realpath: str) {
+    args.push("--project")
+    args.push(repo_realpath.clone())
+    if !client.db_path.is_empty() {
+        args.push("--database")
+        args.push(client.db_path.clone())
+    }
+}
+
+/// Pre-flight search against Etch. Fails loudly with exit code 3 on any subprocess error.
+/// Returns "" when Etch reports no memories found.
+pub fn etch_search(
+    client: EtchClient,
+    repo_realpath: str,
+    prompt: str,
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let query = head_bytes_utf8(prompt.trim(), MAX_SEARCH_QUERY_BYTES)
+    let args = Vec.new<str>()
+    args.push("search")
+    args.push(query)
+    args.push("--limit")
+    args.push("8")
+    push_common_etch_flags(mut args, client, repo_realpath)
+    let res = run_proc(client.bin, args, repo_realpath, .None, 30, "", false) catch {
+        e => fail env_err("etch search failed to launch (${client.bin}): ${e.msg}"),
+    }
+    if res.timed_out {
+        fail env_err("etch search timed out")
+    }
+    if res.exit_code != 0 {
+        let tail = tail_bytes_utf8(res.stderr.trim(), MAX_STDERR_TAIL_BYTES)
+        fail env_err("etch search failed (exit ${res.exit_code}): $tail")
+    }
+    let trimmed = res.stdout.trim()
+    if trimmed.is_empty() || trimmed.starts_with("no memories found") {
+        ""
+    } else {
+        trimmed.clone()
+    }
+}
+
+/// Post-flight deterministic save into Etch. `kind` must be goal|fix|preference|decision.
+pub fn etch_save(
+    client: EtchClient,
+    repo_realpath: str,
+    title: str,
+    body: str,
+    kind: str,
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let args = Vec.new<str>()
+    args.push("save")
+    args.push(title.clone())
+    args.push(body.clone())
+    args.push("--kind")
+    args.push(kind.clone())
+    push_common_etch_flags(mut args, client, repo_realpath)
+    let res = run_proc(client.bin, args, repo_realpath, .None, 30, "", false) catch {
+        e => fail fail_err("etch save failed to launch (${client.bin}): ${e.msg}"),
+    }
+    if res.timed_out {
+        fail fail_err("etch save timed out")
+    }
+    if res.exit_code != 0 {
+        let tail = tail_bytes_utf8(res.stderr.trim(), MAX_STDERR_TAIL_BYTES)
+        fail fail_err("etch save failed (exit ${res.exit_code}): $tail")
+    }
+    res.stdout.trim().clone()
+}

@@ -1,13 +1,185 @@
 namespace zero_core
 
-pub fn greet() -> str {
-    "hello from zero_core\n"
+const USAGE: str = """
+usage: zero <command> [args]
+
+commands:
+  run <repo> <prompt>     Run a task in an isolated worktree through the gate
+  status [<id>]           Show task status (or list all tasks)
+  list                    List all tasks
+  diff <id>               Print diff.patch for a task
+  logs <id>               Print artifacts dir and tail of latest log
+  approve <id>            Merge review_ready task into base branch (--no-ff)
+  reject <id> [--cleanup] Reject review_ready task (keep branch unless --cleanup)
+  cancel <id>             Request cancellation of a task
+
+exit codes:
+  0  review_ready / success
+  1  failed
+  2  blocked (all providers unavailable)
+  3  usage / config / environment error
+"""
+
+fn write_out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) catch {
+        e => std.sys.Stdio.eprintln("warn: stdout write failed: ${e.path}"),
+    }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln(USAGE)
+        return EXIT_ENV_ERROR
+    }
+    let cmd = args[0]
+    match cmd {
+        "--help" | "-h" | "help" => {
+            write_out(USAGE)
+            EXIT_OK
+        },
+        "run" => {
+            if args.len() < 3 {
+                std.sys.Stdio.eprintln("usage: zero run <repo> <prompt>")
+                return EXIT_ENV_ERROR
+            }
+            let repo = args[1]
+            let prompt_parts = args.slice(2, args.len())
+            let prompt = std.text.join(prompt_parts, " ")
+            match try run_task(repo, prompt) {
+                .Ok(sum) => {
+                    write_out("${sum.message}\n")
+                    sum.exit_code
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    e.code
+                },
+            }
+        },
+        "status" => {
+            let tid: Option<str> = if args.len() >= 2 { .Some(args[1].clone()) } else { .None }
+            match try show_status(tid) {
+                .Ok(s) => {
+                    write_out(s)
+                    EXIT_OK
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    e.code
+                },
+            }
+        },
+        "list" => {
+            match try show_list() {
+                .Ok(s) => {
+                    write_out(s)
+                    EXIT_OK
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    e.code
+                },
+            }
+        },
+        "diff" => {
+            if args.len() != 2 {
+                std.sys.Stdio.eprintln("usage: zero diff <id>")
+                return EXIT_ENV_ERROR
+            }
+            match try show_diff(args[1]) {
+                .Ok(s) => {
+                    write_out(s)
+                    EXIT_OK
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    e.code
+                },
+            }
+        },
+        "logs" => {
+            if args.len() != 2 {
+                std.sys.Stdio.eprintln("usage: zero logs <id>")
+                return EXIT_ENV_ERROR
+            }
+            match try show_logs(args[1]) {
+                .Ok(s) => {
+                    write_out(s)
+                    EXIT_OK
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    e.code
+                },
+            }
+        },
+        "approve" => {
+            if args.len() != 2 {
+                std.sys.Stdio.eprintln("usage: zero approve <id>")
+                return EXIT_ENV_ERROR
+            }
+            match try approve_task(args[1]) {
+                .Ok(s) => {
+                    write_out(s)
+                    EXIT_OK
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    e.code
+                },
+            }
+        },
+        "reject" => {
+            if args.len() < 2 || args.len() > 3 {
+                std.sys.Stdio.eprintln("usage: zero reject <id> [--cleanup]")
+                return EXIT_ENV_ERROR
+            }
+            let cleanup = if args.len() == 3 {
+                if args[2] == "--cleanup" {
+                    true
+                } else {
+                    std.sys.Stdio.eprintln("usage: zero reject <id> [--cleanup]")
+                    return EXIT_ENV_ERROR
+                }
+            } else {
+                false
+            }
+            match try reject_task(args[1], cleanup) {
+                .Ok(s) => {
+                    write_out(s)
+                    EXIT_OK
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    e.code
+                },
+            }
+        },
+        "cancel" => {
+            if args.len() != 2 {
+                std.sys.Stdio.eprintln("usage: zero cancel <id>")
+                return EXIT_ENV_ERROR
+            }
+            match try cancel_task(args[1]) {
+                .Ok(s) => {
+                    write_out(s)
+                    EXIT_OK
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    e.code
+                },
+            }
+        },
+        _ => {
+            std.sys.Stdio.eprintln("unknown command '$cmd'\n$USAGE")
+            EXIT_ENV_ERROR
+        },
+    }
 }
 
-test "greets" {
-    assert greet() == "hello from zero_core\n"
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        dispatch(std.os.args())
+    }
 }

@@ -1,0 +1,194 @@
+namespace zero_core
+
+pub fn worktree_path_for(data_dir: str, repo_name_str: str, repo_hash: str, task_id: str) -> str {
+    let dir_name = "${sanitize_name(repo_name_str)}-$repo_hash"
+    std.path.join(std.path.join(std.path.join(data_dir, "worktrees"), dir_name), task_id)
+}
+
+pub fn task_artifacts_dir(data_dir: str, task_id: str) -> str {
+    std.path.join(std.path.join(data_dir, "tasks"), task_id)
+}
+
+pub fn repo_lessons_path(data_dir: str, repo_hash: str) -> str {
+    std.path.join(std.path.join(std.path.join(data_dir, "repos"), repo_hash), "lessons.md")
+}
+
+pub fn git_run(repo_cwd: str, args: Vec<str>) -> SubprocResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    run_proc("git", args, repo_cwd, .None, 120, "", false)?
+}
+
+pub fn git_checked(repo_cwd: str, args: Vec<str>, ctx: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let res = git_run(repo_cwd, args)?
+    if res.timed_out {
+        fail fail_err("git $ctx timed out")
+    }
+    if res.exit_code != 0 {
+        let tail = tail_bytes_utf8(res.stderr.trim(), MAX_STDERR_TAIL_BYTES)
+        fail fail_err("git $ctx failed (exit ${res.exit_code}): $tail")
+    }
+    res.stdout
+}
+
+pub fn resolve_repo_root(repo_arg: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ZeroError } {
+    let resolved = std.sys.Fs.resolve(repo_arg) catch {
+        e => fail env_err("invalid repo path '${e.path}'"),
+    }
+    let args = Vec.new<str>()
+    args.push("rev-parse")
+    args.push("--show-toplevel")
+    let out = git_checked(resolved, args, "rev-parse --show-toplevel")?
+    let top = out.trim()
+    if top.is_empty() {
+        fail env_err("not a git repository: $resolved")
+    }
+    std.sys.Fs.resolve(top) catch {
+        e => fail env_err("failed to resolve repo root '${e.path}'"),
+    }
+}
+
+pub fn repo_basename(repo_realpath: str) -> str {
+    std.path.file_name(repo_realpath) catch { NotFound { .. } => "repo" }
+}
+
+pub fn current_branch(repo_realpath: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let args = Vec.new<str>()
+    args.push("rev-parse")
+    args.push("--abbrev-ref")
+    args.push("HEAD")
+    let out = git_checked(repo_realpath, args, "rev-parse --abbrev-ref HEAD")?
+    let b = out.trim().clone()
+    if b.is_empty() || b == "HEAD" {
+        fail env_err("repo is in detached HEAD state; check out a branch before running zero")
+    }
+    b
+}
+
+pub fn head_commit(repo_realpath: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let args = Vec.new<str>()
+    args.push("rev-parse")
+    args.push("HEAD")
+    let out = git_checked(repo_realpath, args, "rev-parse HEAD")?
+    let sha = out.trim().clone()
+    if sha.is_empty() {
+        fail env_err("repo has no HEAD commit yet")
+    }
+    sha
+}
+
+pub fn is_repo_dirty(repo_realpath: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let args = Vec.new<str>()
+    args.push("status")
+    args.push("--porcelain")
+    let out = git_checked(repo_realpath, args, "status --porcelain")?
+    !out.trim().is_empty()
+}
+
+pub fn create_worktree(
+    repo_realpath: str,
+    branch: str,
+    worktree_dir: str,
+    base_commit: str,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let parent = std.path.parent(worktree_dir) catch { NotFound { .. } => fail env_err("bad worktree path: $worktree_dir") }
+    std.sys.Fs.make_dir_all(parent) catch {
+        e => fail env_err("failed to create worktree parent ${e.path}"),
+    }
+    let args = Vec.new<str>()
+    args.push("worktree")
+    args.push("add")
+    args.push("-b")
+    args.push(branch.clone())
+    args.push(worktree_dir.clone())
+    args.push(base_commit.clone())
+    let _ = git_checked(repo_realpath, args, "worktree add $branch")?
+}
+
+pub fn remove_worktree(repo_realpath: str, worktree_dir: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let exists = std.sys.Fs.exists(worktree_dir) catch {
+        e => fail fail_err("failed to stat worktree ${e.path}"),
+    }
+    if !exists {
+        let prune = Vec.new<str>()
+        prune.push("worktree")
+        prune.push("prune")
+        let _ = git_checked(repo_realpath, prune, "worktree prune")?
+        return
+    }
+    let args = Vec.new<str>()
+    args.push("worktree")
+    args.push("remove")
+    args.push("--force")
+    args.push(worktree_dir.clone())
+    let _ = git_checked(repo_realpath, args, "worktree remove $worktree_dir")?
+}
+
+pub fn delete_branch(repo_realpath: str, branch: str, force: bool) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let args = Vec.new<str>()
+    args.push("branch")
+    args.push(if force { "-D" } else { "-d" })
+    args.push(branch.clone())
+    let _ = git_checked(repo_realpath, args, "branch delete $branch")?
+}
+
+/// Commit any uncommitted worker edits inside the worktree on `zero/<id>` so `git merge` captures them cleanly.
+/// Returns true if a new commit was created.
+pub fn commit_worktree_changes(worktree_dir: str, msg: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let st_args = Vec.new<str>()
+    st_args.push("status")
+    st_args.push("--porcelain")
+    let st = git_checked(worktree_dir, st_args, "worktree status")?
+    if st.trim().is_empty() {
+        return false
+    }
+    let add_args = Vec.new<str>()
+    add_args.push("add")
+    add_args.push("-A")
+    let _ = git_checked(worktree_dir, add_args, "worktree add -A")?
+    let c_args = Vec.new<str>()
+    c_args.push("commit")
+    c_args.push("-m")
+    c_args.push(msg.clone())
+    let _ = git_checked(worktree_dir, c_args, "worktree commit")?
+    true
+}
+
+/// Compute unified diff including staged/unstaged changes and untracked files relative to `base_commit`.
+pub fn generate_diff(worktree_dir: str, base_commit: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let add_args = Vec.new<str>()
+    add_args.push("add")
+    add_args.push("-N")
+    add_args.push(".")
+    let _ = git_checked(worktree_dir, add_args, "add -N .")?
+    let args = Vec.new<str>()
+    args.push("diff")
+    args.push(base_commit.clone())
+    git_checked(worktree_dir, args, "diff $base_commit")?
+}
+
+pub fn generate_diffstat(worktree_dir: str, base_commit: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let args = Vec.new<str>()
+    args.push("diff")
+    args.push("--stat")
+    args.push(base_commit.clone())
+    let out = git_checked(worktree_dir, args, "diff --stat")?
+    out.trim().clone()
+}
+
+pub fn write_diff_patch(worktree_dir: str, base_commit: str, patch_path: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let diff = generate_diff(worktree_dir, base_commit)?
+    std.sys.write_text(patch_path, diff) catch {
+        e => fail fail_err("failed to write ${e.path}"),
+    }
+    generate_diffstat(worktree_dir, base_commit)?
+}
+
+pub fn merge_no_ff(repo_realpath: str, branch: str, message: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let args = Vec.new<str>()
+    args.push("merge")
+    args.push("--no-ff")
+    args.push("-m")
+    args.push(message.clone())
+    args.push(branch.clone())
+    let _ = git_checked(repo_realpath, args, "merge --no-ff $branch")?
+    head_commit(repo_realpath)?
+}

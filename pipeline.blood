@@ -1,0 +1,650 @@
+namespace zero_core
+
+pub struct RunSummary {
+    pub exit_code: u8,
+    pub task_id: str,
+    pub status: str,
+    pub message: str,
+}
+
+fn write_text_checked(path: str, text: str) needs { std.sys.Fs } fails { ZeroError } {
+    std.sys.write_text(path, text) catch {
+        e => fail fail_err("failed to write ${e.path}"),
+    }
+}
+
+fn append_text_checked(path: str, line: str) needs { std.sys.Fs } fails { ZeroError } {
+    let exists = std.sys.Fs.exists(path) catch {
+        e => fail fail_err("failed to stat ${e.path}"),
+    }
+    let existing = if exists {
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { path: p, .. } => fail fail_err("failed to read $p"),
+            Malformed { .. } => fail fail_err("$path is not valid UTF-8"),
+        }
+    } else {
+        ""
+    }
+    let next = existing.clone()
+    if !next.is_empty() && !next.ends_with("\n") {
+        next.push("\n")
+    }
+    next.push(line)
+    if !next.ends_with("\n") {
+        next.push("\n")
+    }
+    write_text_checked(path, next)?
+}
+
+fn record_cmd_event(
+    mut store: Store,
+    task_id: str,
+    kind: str,
+    cmd_desc: str,
+    res: SubprocResult,
+) needs { std.sys.Fs, std.sys.Clock } fails { ZeroError } {
+    let tail = tail_bytes_utf8(if res.stderr.is_empty() { res.stdout.trim() } else { res.stderr.trim() }, MAX_STDERR_TAIL_BYTES)
+    let data = "{\"cmd\":${json_escape(cmd_desc)},\"exit_code\":${res.exit_code},\"timed_out\":${if res.timed_out { "true" } else { "false" }},\"duration_ms\":${res.duration_ms},\"stderr_tail\":${json_escape(tail)}}"
+    store.append_event(task_id, kind, data, now_ms())?
+}
+
+/// Read repo AGENTS.md (if any) and Zero's per-repo lessons.md, capped at 8 KiB total.
+fn load_docs_block(repo_realpath: str, lessons_path: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let out = ""
+    let agents_path = std.path.join(repo_realpath, "AGENTS.md")
+    if (std.sys.Fs.exists(agents_path) catch { std.sys.IoError { .. } => false }) {
+        let agents = std.sys.Fs.read_text(agents_path) catch {
+            std.sys.IoError { path: p, .. } => {
+                std.sys.Stdio.eprintln("warn: could not read $p")
+                ""
+            },
+            Malformed { .. } => {
+                std.sys.Stdio.eprintln("warn: $agents_path is not valid UTF-8")
+                ""
+            },
+        }
+        let trimmed = agents.trim()
+        if !trimmed.is_empty() {
+            let chunk = head_bytes_utf8(trimmed, MAX_DOCS_BYTES)
+            out.push("<zero-repo-docs source=\"AGENTS.md\">\n$chunk\n</zero-repo-docs>\n")
+        }
+    }
+    if out.len() < MAX_DOCS_BYTES && (std.sys.Fs.exists(lessons_path) catch { std.sys.IoError { .. } => false }) {
+        let lessons = std.sys.Fs.read_text(lessons_path) catch {
+            std.sys.IoError { path: p, .. } => {
+                std.sys.Stdio.eprintln("warn: could not read $p")
+                ""
+            },
+            Malformed { .. } => {
+                std.sys.Stdio.eprintln("warn: $lessons_path is not valid UTF-8")
+                ""
+            },
+        }
+        let trimmed = lessons.trim()
+        if !trimmed.is_empty() {
+            let rem = MAX_DOCS_BYTES - out.len()
+            let header = "<zero-repo-docs source=\"lessons.md\">\n"
+            let footer = "\n</zero-repo-docs>\n"
+            if rem > header.len() + footer.len() {
+                let budget = rem - header.len() - footer.len()
+                let tail = tail_bytes_utf8(trimmed, budget)
+                out.push("$header$tail$footer")
+            }
+        }
+    }
+    out
+}
+
+fn compose_prompt(base_prompt: str, memory_block: str, docs_block: str, failure_block: str) -> str {
+    let out = base_prompt.clone()
+    if !memory_block.is_empty() {
+        out.push("\n\n")
+        out.push(memory_block)
+    }
+    if !docs_block.is_empty() {
+        out.push("\n\n")
+        out.push(docs_block)
+    }
+    if !failure_block.is_empty() {
+        out.push("\n\n")
+        out.push(failure_block)
+    }
+    out
+}
+
+fn write_retro_and_lesson(
+    mut store: Store,
+    repo_realpath: str,
+    repo_hash: str,
+    data_dir: str,
+    artifacts_dir: str,
+    task_id: str,
+    status: str,
+    repo_name: str,
+    attempts: u64,
+    failing_cmd: str,
+    err_sig: str,
+    diffstat_text: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { ZeroError } {
+    let lesson = format_retro(task_id, status, repo_name, attempts, failing_cmd, err_sig, diffstat_text)
+    let retro_md = "# Zero Retro — $task_id\n\n- Repo: $repo_name ($repo_realpath)\n- Status: $status\n- Attempts: $attempts\n- Failing gate: ${if failing_cmd.is_empty() { "none" } else { failing_cmd }}\n- Diffstat: ${if diffstat_text.is_empty() { "(empty)" } else { first_line(diffstat_text) }}\n\n## Lesson\n\n$lesson\n"
+    write_text_checked(std.path.join(artifacts_dir, "retro.md"), retro_md)?
+    let inserted = store.insert_lesson_if_new(repo_realpath, lesson, now_ms())?
+    if inserted {
+        let lp = repo_lessons_path(data_dir, repo_hash)
+        let ldir = std.path.parent(lp) catch { NotFound { .. } => fail fail_err("bad lessons path") }
+        std.sys.Fs.make_dir_all(ldir) catch { e => fail fail_err("failed to create ${e.path}") }
+        append_text_checked(lp, "- $lesson")?
+    }
+    lesson
+}
+
+fn run_gate(
+    mut store: Store,
+    task_id: str,
+    worktree: str,
+    artifacts_dir: str,
+    attempt: u64,
+    verify: Vec<VerifyCmd>,
+) -> (bool, str, str, str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    for step in verify {
+        let log_name = "verify-$attempt-${sanitize_name(step.name)}.log"
+        let log_path = std.path.join(artifacts_dir, log_name)
+        store.append_event(
+            task_id,
+            "intent",
+            "{\"action\":\"verify\",\"name\":${json_escape(step.name)},\"cmd\":${json_escape(step.run)}}",
+            now_ms(),
+        )?
+        let args = Vec.new<str>()
+        args.push("-c")
+        args.push(step.run.clone())
+        // Verify commands are trusted (repo-owner authored) and inherit host environment.
+        let res = run_proc("/bin/sh", args, worktree, .None, step.timeout_sec, log_path, true)?
+        record_cmd_event(mut store, task_id, "verify_result", step.run, res)?
+        if res.timed_out || res.exit_code != 0 {
+            let reason = if res.timed_out { "timed out after ${step.timeout_sec}s" } else { "exit ${res.exit_code}" }
+            let combined = if res.stdout.is_empty() { res.stderr.clone() } else { res.stdout.clone() }
+            let tail_sig = tail_bytes_utf8(combined, 400)
+            return (false, step.name.clone(), "$reason\n$combined", tail_sig)
+        }
+    }
+    (true, "", "", "")
+}
+
+fn boot_recover(mut store: Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { ZeroError } {
+    let entries = store.recover_interrupted(now_ms())?
+    for entry in entries {
+        let parts = entry.split(":")
+        if parts.len() == 2 {
+            let pid = std.num.parse_i64(parts[1]) catch { Malformed { .. } | std.Overflow { .. } => 0 }
+            kill_pgid_best_effort(pid)
+        }
+    }
+}
+
+fn save_etch_postflight(
+    etch_client: EtchClient,
+    repo_realpath: str,
+    repo_name: str,
+    task_id: str,
+    status: str,
+    base_commit: str,
+    prompt: str,
+    attempts: u64,
+    providers_used: str,
+    failing_cmd: str,
+    diffstat_text: str,
+    worktree: str,
+    lesson: str,
+) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let short_id = if task_id.len() >= 8 { task_id[0..8].clone() } else { task_id.clone() }
+    let title = "zero task $short_id: $status ($repo_name)"
+    let kind = if status == "review_ready" { "fix" } else { "decision" }
+    let body = "repo: $repo_realpath\nbase_commit: $base_commit\nprompt: ${head_bytes_utf8(prompt.trim(), 400)}\nattempts: $attempts\nproviders: $providers_used\ngate: $status${if !failing_cmd.is_empty() { " (failed: $failing_cmd)" } else { "" }}\ndiffstat: ${first_line(diffstat_text)}\nworktree: $worktree\nlesson: $lesson"
+    match try etch_save(etch_client, repo_realpath, title, body, kind) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.msg),
+    }
+}
+
+pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host } fails { ZeroError } {
+    if prompt.trim().is_empty() {
+        fail env_err("task prompt cannot be empty")
+    }
+    let zero_cfg = load_zero_config()?
+    let repo_realpath = resolve_repo_root(repo_arg)?
+    let repo_name = repo_basename(repo_realpath)
+    let rhash = repo_hash8(repo_realpath)
+    let factory = load_factory_config(repo_realpath)?
+
+    if !is_unsandboxed() {
+        let _ = require_bwrap()?
+    }
+
+    let lock = acquire_instance_lock(zero_cfg.data_dir)?
+    defer lock.release()
+
+    let db_path = std.path.join(zero_cfg.data_dir, "zero.db")
+    let store = Store.open(db_path)?
+    defer store.close()
+    boot_recover(mut store)?
+
+    // Pre-flight Etch search (fail loudly with exit 3 before creating a worktree).
+    let etch_client = default_etch_client()
+    let raw_memories = etch_search(etch_client, repo_realpath, prompt)?
+    let memory_block = format_memory_block(raw_memories)
+
+    let base_branch = current_branch(repo_realpath)?
+    let base_commit = head_commit(repo_realpath)?
+    let task_id = make_task_id() catch { _ => fail env_err("failed to generate random task id") }
+    let branch = "zero/$task_id"
+    let worktree = worktree_path_for(zero_cfg.data_dir, repo_name, rhash, task_id)
+    let artifacts_dir = task_artifacts_dir(zero_cfg.data_dir, task_id)
+    std.sys.Fs.make_dir_all(artifacts_dir) catch {
+        e => fail env_err("failed to create artifacts dir ${e.path}"),
+    }
+
+    let docs_block = load_docs_block(repo_realpath, repo_lessons_path(zero_cfg.data_dir, rhash))
+    let full_initial_prompt = compose_prompt(prompt, memory_block, docs_block, "")
+    write_text_checked(std.path.join(artifacts_dir, "prompt.md"), full_initial_prompt)?
+
+    store.create_task(
+        task_id,
+        repo_realpath,
+        rhash,
+        prompt,
+        base_branch,
+        base_commit,
+        branch,
+        worktree,
+        factory.max_attempts,
+        now_ms(),
+    )?
+
+    if store.has_active_for_repo(rhash, task_id)? {
+        let msg = "another task is already active for repo $repo_realpath; task $task_id queued"
+        return RunSummary { exit_code: EXIT_BLOCKED, task_id: task_id, status: "queued", message: msg }
+    }
+
+    store.append_event(task_id, "intent", "{\"action\":\"worktree_add\",\"branch\":${json_escape(branch)}}", now_ms())?
+    create_worktree(repo_realpath, branch, worktree, base_commit) catch {
+        e => {
+            store.transition(task_id, .Failed, "worktree_error", "{\"error\":${json_escape(e.msg)}}", e.msg, now_ms())?
+            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "failed", message: e.msg }
+        },
+    }
+    store.append_event(task_id, "worktree_created", "{\"worktree\":${json_escape(worktree)}}", now_ms())?
+
+    let task_start_ms = now_ms()
+    let task_deadline_ms = task_start_ms + zero_cfg.task_timeout_sec.to_i64() * 1000
+    let attempt: u64 = 1
+    let failure_block = ""
+    let last_provider = ""
+    let last_session_id = ""
+    let providers_used = ""
+    let cur_state = TaskState.Queued
+
+    loop {
+        if store.is_cancel_requested(task_id)? {
+            store.transition(task_id, .Cancelled, "cancelled", "{}", "cancelled by user", now_ms())?
+            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "cancelled", message: "task cancelled" }
+        }
+        if now_ms() >= task_deadline_ms {
+            let msg = "task exceeded wall limit (${zero_cfg.task_timeout_sec}s)"
+            let ds = write_diff_patch(worktree, base_commit, std.path.join(artifacts_dir, "diff.patch")) catch {
+                e => {
+                    std.sys.Stdio.eprintln("warn: diff generation failed on timeout: ${e.msg}")
+                    ""
+                },
+            }
+            let lesson = write_retro_and_lesson(mut store, repo_realpath, rhash, zero_cfg.data_dir, artifacts_dir, task_id, "failed", repo_name, attempt, "", msg, ds)?
+            let _ = save_etch_postflight(etch_client, repo_realpath, repo_name, task_id, "failed", base_commit, prompt, attempt, providers_used, "", ds, worktree, lesson)
+            store.transition(task_id, .Failed, "task_timeout", "{}", msg, now_ms())?
+            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "failed", message: msg }
+        }
+
+        store.transition(task_id, .Running, "attempt_start", "{\"attempt\":$attempt}", "", now_ms())?
+        cur_state = .Running
+        store.set_attempt(task_id, attempt, now_ms())?
+
+        let now = now_ms()
+        let earliest_wake: i64 = 0
+        let available = Vec.new<str>()
+        for prov in factory.workers {
+            let ps = store.get_provider_state(prov)?
+            if ps.blocked_until_ms > now {
+                if earliest_wake == 0 || ps.blocked_until_ms < earliest_wake {
+                    earliest_wake = ps.blocked_until_ms
+                }
+            } else {
+                available.push(prov.clone())
+            }
+        }
+        if available.is_empty() {
+            let wake_msg = "blocked until $earliest_wake ms (all providers rate-limited/unavailable)"
+            store.transition(task_id, .Blocked, "all_providers_blocked", "{\"blocked_until_ms\":$earliest_wake}", wake_msg, now_ms())?
+            return RunSummary { exit_code: EXIT_BLOCKED, task_id: task_id, status: "blocked", message: wake_msg }
+        }
+
+        let worker_ok = false
+        let last_worker_err = ""
+        for prov in available {
+            let same_session = attempt > 1 && last_provider == prov && !last_session_id.is_empty()
+            let send_prompt = if same_session {
+                failure_block.clone()
+            } else {
+                compose_prompt(prompt, memory_block, docs_block, failure_block)
+            }
+            let send_sid = if same_session { last_session_id.clone() } else { "" }
+            let inv = build_worker_invocation(prov, task_id, .Implementer, send_prompt, send_sid, worktree, zero_cfg.data_dir, zero_cfg) catch {
+                e => {
+                    last_worker_err = e.msg.clone()
+                    store.append_event(task_id, "provider_unavailable", "{\"provider\":${json_escape(prov)},\"error\":${json_escape(e.msg)}}", now_ms())?
+                    let _ = store.record_provider_failure(prov, .Crash, .None, e.msg, now_ms())?
+                    continue
+                },
+            }
+            if !providers_used.is_empty() {
+                providers_used.push(",")
+            }
+            providers_used.push(prov)
+
+            let ext = if prov == "opencode" { "jsonl" } else { "log" }
+            let out_path = std.path.join(artifacts_dir, "attempt-$attempt-${sanitize_name(prov)}.$ext")
+            store.append_event(
+                task_id,
+                "intent",
+                "{\"action\":\"worker\",\"attempt\":$attempt,\"provider\":${json_escape(prov)},\"model\":${json_escape(inv.model)}}",
+                now_ms(),
+            )?
+            let res = run_proc(inv.program, inv.args, inv.cwd, inv.env, zero_cfg.worker_timeout_sec, out_path, false)?
+            cleanup_opencode_mountpoints(worktree, inv.created_opencode_dir, inv.created_agents_dir)
+            record_cmd_event(mut store, task_id, "worker_result", "$prov (attempt $attempt)", res)?
+
+            let parsed = parse_worker_result(prov, res.stdout, res.stderr, res.exit_code, res.timed_out)
+            let is_rl = parsed.outcome == .RateLimited || parsed.outcome == .Quota
+            store.record_worker_run(
+                task_id,
+                attempt,
+                prov,
+                inv.model,
+                parsed.session_id,
+                res.exit_code,
+                res.duration_ms,
+                is_rl,
+                out_path,
+                now_ms(),
+            )?
+
+            if is_infra_failure(parsed.outcome) {
+                let err_text = if parsed.summary.is_empty() { outcome_name(parsed.outcome) } else { parsed.summary.clone() }
+                last_worker_err = "$prov: $err_text"
+                let _ = store.record_provider_failure(prov, parsed.outcome, parsed.retry_after_ms, err_text, now_ms())?
+                store.append_event(
+                    task_id,
+                    "provider_fallback",
+                    "{\"provider\":${json_escape(prov)},\"outcome\":${json_escape(outcome_name(parsed.outcome))},\"error\":${json_escape(err_text)}}",
+                    now_ms(),
+                )?
+                continue
+            }
+
+            store.record_provider_success(prov, now_ms())?
+            last_provider = prov.clone()
+            last_session_id = parsed.session_id.clone()
+            worker_ok = true
+            break
+        }
+
+        if !worker_ok {
+            // Re-check whether providers are now blocked.
+            let check_now = now_ms()
+            let wake_after: i64 = 0
+            let any_open = false
+            for prov in factory.workers {
+                let ps = store.get_provider_state(prov)?
+                if ps.blocked_until_ms > check_now {
+                    if wake_after == 0 || ps.blocked_until_ms < wake_after {
+                        wake_after = ps.blocked_until_ms
+                    }
+                } else {
+                    any_open = true
+                }
+            }
+            if !any_open && wake_after > 0 {
+                let msg = "blocked until $wake_after ms ($last_worker_err)"
+                store.transition(task_id, .Blocked, "all_providers_blocked", "{\"blocked_until_ms\":$wake_after}", msg, now_ms())?
+                return RunSummary { exit_code: EXIT_BLOCKED, task_id: task_id, status: "blocked", message: msg }
+            }
+            let ds = write_diff_patch(worktree, base_commit, std.path.join(artifacts_dir, "diff.patch")) catch {
+                e => {
+                    std.sys.Stdio.eprintln("warn: diff generation failed: ${e.msg}")
+                    ""
+                },
+            }
+            let lesson = write_retro_and_lesson(mut store, repo_realpath, rhash, zero_cfg.data_dir, artifacts_dir, task_id, "failed", repo_name, attempt, "", last_worker_err, ds)?
+            let _ = save_etch_postflight(etch_client, repo_realpath, repo_name, task_id, "failed", base_commit, prompt, attempt, providers_used, "", ds, worktree, lesson)
+            store.transition(task_id, .Failed, "workers_failed", "{\"error\":${json_escape(last_worker_err)}}", last_worker_err, now_ms())?
+            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "failed", message: "all workers failed: $last_worker_err\nartifacts: $artifacts_dir" }
+        }
+
+        if store.is_cancel_requested(task_id)? {
+            store.transition(task_id, .Cancelled, "cancelled", "{}", "cancelled by user", now_ms())?
+            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "cancelled", message: "task cancelled" }
+        }
+
+        store.transition(task_id, .Verifying, "verify_start", "{\"attempt\":$attempt}", "", now_ms())?
+        cur_state = .Verifying
+        let (passed, fail_name, fail_out, fail_sig) = run_gate(mut store, task_id, worktree, artifacts_dir, attempt, factory.verify)?
+
+        if passed {
+            let ds = write_diff_patch(worktree, base_commit, std.path.join(artifacts_dir, "diff.patch"))?
+            let lesson = write_retro_and_lesson(mut store, repo_realpath, rhash, zero_cfg.data_dir, artifacts_dir, task_id, "review_ready", repo_name, attempt, "", "", ds)?
+            if save_etch_postflight(etch_client, repo_realpath, repo_name, task_id, "review_ready", base_commit, prompt, attempt, providers_used, "", ds, worktree, lesson) is .Some(e_err) {
+                store.transition(task_id, .Failed, "etch_error", "{\"error\":${json_escape(e_err)}}", e_err, now_ms())?
+                return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "failed", message: "etch post-flight save failed: $e_err\nartifacts: $artifacts_dir" }
+            }
+            store.transition(task_id, .ReviewReady, "gate_passed", "{\"attempt\":$attempt}", "", now_ms())?
+            let msg = "task: $task_id\nstatus: review_ready\nworktree: $worktree\nbranch: $branch\nartifacts: $artifacts_dir\ndiffstat:\n${if ds.is_empty() { "(no changes)" } else { ds }}"
+            return RunSummary { exit_code: EXIT_OK, task_id: task_id, status: "review_ready", message: msg }
+        }
+
+        if attempt < factory.max_attempts {
+            failure_block = format_feedback_block(fail_out)
+            attempt += 1
+            store.append_event(task_id, "retry", "{\"next_attempt\":$attempt,\"failed_step\":${json_escape(fail_name)}}", now_ms())?
+            continue
+        }
+
+        let ds = write_diff_patch(worktree, base_commit, std.path.join(artifacts_dir, "diff.patch"))?
+        let lesson = write_retro_and_lesson(mut store, repo_realpath, rhash, zero_cfg.data_dir, artifacts_dir, task_id, "failed", repo_name, attempt, fail_name, fail_sig, ds)?
+        if save_etch_postflight(etch_client, repo_realpath, repo_name, task_id, "failed", base_commit, prompt, attempt, providers_used, fail_name, ds, worktree, lesson) is .Some(e_err) {
+            store.append_event(task_id, "etch_error", "{\"error\":${json_escape(e_err)}}", now_ms())?
+        }
+        let err_summary = "verification step '$fail_name' failed after $attempt attempt(s)"
+        store.transition(task_id, .Failed, "gate_failed", "{\"step\":${json_escape(fail_name)},\"attempt\":$attempt}", err_summary, now_ms())?
+        let msg = "task: $task_id\nstatus: failed\nfailed_step: $fail_name\nworktree: $worktree\nbranch: $branch\nartifacts: $artifacts_dir\ndiffstat:\n${if ds.is_empty() { "(no changes)" } else { ds }}"
+        return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "failed", message: msg }
+    }
+    RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: state_name(cur_state), message: "unexpected loop exit" }
+}
+
+pub fn approve_task(task_id: str) -> str needs { std.sys.Host } fails { ZeroError } {
+    let zero_cfg = load_zero_config()?
+    let lock = acquire_instance_lock(zero_cfg.data_dir)?
+    defer lock.release()
+    let store = Store.open(std.path.join(zero_cfg.data_dir, "zero.db"))?
+    defer store.close()
+
+    let .Some(task) = store.get_task(task_id)? else {
+        fail env_err("task not found: $task_id")
+    }
+    if task.status != "review_ready" {
+        fail env_err("task $task_id is in state '${task.status}', expected 'review_ready'")
+    }
+    if is_repo_dirty(task.repo)? {
+        fail env_err("repo ${task.repo} has uncommitted changes; clean checkout before approving")
+    }
+    let cur_branch = current_branch(task.repo)?
+    if cur_branch != task.base_branch {
+        fail env_err("repo ${task.repo} is on branch '$cur_branch', expected '${task.base_branch}'")
+    }
+    let cur_head = head_commit(task.repo)?
+    if cur_head != task.base_commit {
+        fail env_err("base branch '${task.base_branch}' moved from ${task.base_commit} to $cur_head; refusing to auto-merge")
+    }
+    let msg = "zero: ${first_line(task.prompt)}"
+    let _ = commit_worktree_changes(task.worktree, msg)?
+    let merge_sha = merge_no_ff(task.repo, task.branch, msg)?
+    store.set_merge_commit(task_id, merge_sha, now_ms())?
+    remove_worktree(task.repo, task.worktree)?
+    delete_branch(task.repo, task.branch, false)?
+    store.transition(task_id, .Approved, "approved", "{\"merge_commit\":${json_escape(merge_sha)}}", "", now_ms())?
+    "approved $task_id -> merge $merge_sha\n"
+}
+
+pub fn reject_task(task_id: str, cleanup: bool) -> str needs { std.sys.Host } fails { ZeroError } {
+    let zero_cfg = load_zero_config()?
+    let lock = acquire_instance_lock(zero_cfg.data_dir)?
+    defer lock.release()
+    let store = Store.open(std.path.join(zero_cfg.data_dir, "zero.db"))?
+    defer store.close()
+
+    let .Some(task) = store.get_task(task_id)? else {
+        fail env_err("task not found: $task_id")
+    }
+    if task.status != "review_ready" {
+        fail env_err("task $task_id is in state '${task.status}', expected 'review_ready'")
+    }
+    remove_worktree(task.repo, task.worktree)?
+    if cleanup {
+        delete_branch(task.repo, task.branch, true)?
+    }
+    store.transition(task_id, .Rejected, "rejected", "{\"cleanup\":${if cleanup { "true" } else { "false" }}}", "", now_ms())?
+    "rejected $task_id${if cleanup { " (branch deleted)" } else { " (branch kept: ${task.branch})" }}\n"
+}
+
+pub fn cancel_task(task_id: str) -> str needs { std.sys.Host } fails { ZeroError } {
+    let zero_cfg = load_zero_config()?
+    let store = Store.open(std.path.join(zero_cfg.data_dir, "zero.db"))?
+    defer store.close()
+
+    let .Some(task) = store.get_task(task_id)? else {
+        fail env_err("task not found: $task_id")
+    }
+    let .Some(st) = parse_state(task.status) else {
+        fail fail_err("invalid state '${task.status}'")
+    }
+    if is_terminal_state(st) {
+        fail env_err("task $task_id is already terminal ('${task.status}')")
+    }
+    store.request_cancel(task_id, now_ms())?
+    if st == .Queued || st == .Blocked {
+        store.transition(task_id, .Cancelled, "cancelled", "{}", "cancelled by user", now_ms())?
+        return "cancelled $task_id\n"
+    }
+    "cancel requested for $task_id (current state: ${task.status})\n"
+}
+
+pub fn show_status(task_id_opt: Option<str>) -> str needs { std.sys.Host } fails { ZeroError } {
+    let zero_cfg = load_zero_config()?
+    let store = Store.open(std.path.join(zero_cfg.data_dir, "zero.db"))?
+    defer store.close()
+    match task_id_opt {
+        .Some(tid) => {
+            let .Some(t) = store.get_task(tid)? else {
+                fail env_err("task not found: $tid")
+            }
+            let runs = store.get_worker_runs(tid)?
+            let out = "id: ${t.id}\nstatus: ${t.status}\nrepo: ${t.repo}\nbranch: ${t.branch}\nworktree: ${t.worktree}\nbase: ${t.base_branch} (${t.base_commit})\nattempt: ${t.attempt}/${t.max_attempts}\nprompt: ${t.prompt}\n"
+            if !t.error.is_empty() {
+                out.push("error: ${t.error}\n")
+            }
+            if !runs.is_empty() {
+                out.push("worker_runs:\n")
+                for r in runs {
+                    out.push("  attempt ${r.attempt} ${r.provider} exit=${r.exit_code} dur=${r.duration_ms}ms rl=${r.rate_limited} sid=${r.session_id} out=${r.output_path}\n")
+                }
+            }
+            out
+        },
+        .None => show_list_inner(mut store)?,
+    }
+}
+
+fn show_list_inner(mut store: Store) -> str needs { std.sys.Fs } fails { ZeroError } {
+    let tasks = store.list_tasks()?
+    if tasks.is_empty() {
+        return "no tasks\n"
+    }
+    let out = ""
+    for t in tasks {
+        let short_id = if t.id.len() >= 12 { t.id[0..12].clone() } else { t.id.clone() }
+        out.push("$short_id  ${t.status}  ${t.attempt}/${t.max_attempts}  ${repo_basename(t.repo)}  ${first_line(t.prompt)}\n")
+    }
+    out
+}
+
+pub fn show_list() -> str needs { std.sys.Host } fails { ZeroError } {
+    let zero_cfg = load_zero_config()?
+    let store = Store.open(std.path.join(zero_cfg.data_dir, "zero.db"))?
+    defer store.close()
+    show_list_inner(mut store)?
+}
+
+pub fn show_diff(task_id: str) -> str needs { std.sys.Host } fails { ZeroError } {
+    let zero_cfg = load_zero_config()?
+    let store = Store.open(std.path.join(zero_cfg.data_dir, "zero.db"))?
+    defer store.close()
+    let .Some(task) = store.get_task(task_id)? else {
+        fail env_err("task not found: $task_id")
+    }
+    let patch_path = std.path.join(task_artifacts_dir(zero_cfg.data_dir, task_id), "diff.patch")
+    if (std.sys.Fs.exists(patch_path) catch { std.sys.IoError { .. } => false }) {
+        let text = std.sys.Fs.read_text(patch_path) catch {
+            std.sys.IoError { path: p, .. } => fail fail_err("failed to read $p"),
+            Malformed { .. } => fail fail_err("$patch_path is not valid UTF-8"),
+        }
+        return text
+    }
+    if (std.sys.Fs.exists(task.worktree) catch { std.sys.IoError { .. } => false }) {
+        return generate_diff(task.worktree, task.base_commit)?
+    }
+    fail env_err("no diff.patch or worktree found for task $task_id")
+}
+
+pub fn show_logs(task_id: str) -> str needs { std.sys.Host } fails { ZeroError } {
+    let zero_cfg = load_zero_config()?
+    let store = Store.open(std.path.join(zero_cfg.data_dir, "zero.db"))?
+    defer store.close()
+    let .Some(_) = store.get_task(task_id)? else {
+        fail env_err("task not found: $task_id")
+    }
+    let adir = task_artifacts_dir(zero_cfg.data_dir, task_id)
+    let out = "artifacts: $adir\n"
+    let entries = std.sys.Fs.list(adir) catch {
+        e => fail fail_err("failed to list ${e.path}"),
+    }
+    let latest_log = ""
+    for e in entries {
+        if e.name.ends_with(".log") || e.name.ends_with(".jsonl") {
+            latest_log = e.name.clone()
+        }
+    }
+    if latest_log.is_empty() {
+        out.push("(no worker or verify logs yet)\n")
+        return out
+    }
+    let log_path = std.path.join(adir, latest_log)
+    let content = std.sys.Fs.read_text(log_path) catch {
+        std.sys.IoError { path: p, .. } => fail fail_err("failed to read $p"),
+        Malformed { .. } => fail fail_err("$log_path is not valid UTF-8"),
+    }
+    out.push("latest: $log_path\n---\n")
+    out.push(tail_bytes_utf8(content, 4096))
+    if !out.ends_with("\n") {
+        out.push("\n")
+    }
+    out
+}

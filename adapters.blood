@@ -1,0 +1,579 @@
+namespace zero_core
+
+pub struct WorkerInvocation {
+    pub program: str,
+    pub args: Vec<str>,
+    pub env: Option<Vec<str>>,
+    pub model: str,
+    pub cwd: str,
+    pub unsandboxed: bool,
+    pub created_opencode_dir: bool,
+    pub created_agents_dir: bool,
+}
+
+const OPENCODE_IMPLEMENTER_AGENT: str = """
+---
+description: Zero implementer worker
+mode: primary
+permission:
+  edit: allow
+  browser: deny
+---
+You are a headless implementation worker invoked by Zero. Make minimal, correct edits inside the worktree to satisfy the task. Do not modify files outside the worktree.
+"""
+
+const OPENCODE_EXPLORER_AGENT: str = """
+---
+description: Zero read-only explorer worker
+mode: primary
+permission:
+  edit: deny
+  write: deny
+  patch: deny
+  browser: deny
+---
+You are a read-only explorer invoked by Zero. Inspect the codebase and report findings without editing files.
+"""
+
+pub fn ensure_opencode_agents_dir(data_dir: str) -> str needs { std.sys.Fs } fails { ZeroError } {
+    let dir = std.path.join(data_dir, "opencode-agents")
+    std.sys.Fs.make_dir_all(dir) catch {
+        e => fail env_err("failed to create ${e.path}"),
+    }
+    let impl_path = std.path.join(dir, "zero-implementer.md")
+    std.sys.write_text(impl_path, OPENCODE_IMPLEMENTER_AGENT) catch {
+        e => fail env_err("failed to write ${e.path}"),
+    }
+    let exp_path = std.path.join(dir, "zero-explorer.md")
+    std.sys.write_text(exp_path, OPENCODE_EXPLORER_AGENT) catch {
+        e => fail env_err("failed to write ${e.path}"),
+    }
+    dir
+}
+
+/// Remove empty `.opencode/agents` / `.opencode` mountpoints created by bwrap inside a worktree.
+pub fn cleanup_opencode_mountpoints(worktree: str, created_opencode: bool, created_agents: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    if created_agents {
+        let agents = std.path.join(worktree, ".opencode/agents")
+        let _ = std.sys.Fs.remove(agents) catch {
+            e => std.sys.Stdio.eprintln("warn: could not remove mountpoint ${e.path}"),
+        }
+    }
+    if created_opencode {
+        let oc = std.path.join(worktree, ".opencode")
+        let _ = std.sys.Fs.remove(oc) catch {
+            e => std.sys.Stdio.eprintln("warn: could not remove mountpoint ${e.path}"),
+        }
+    }
+}
+
+pub fn find_in_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if name.contains("/") {
+        let exists = std.sys.Fs.exists(name) catch { std.sys.IoError { .. } => false }
+        if exists {
+            let resolved = std.sys.Fs.resolve(name) catch { std.sys.IoError { .. } => name.clone() }
+            return .Some(resolved)
+        }
+        return .None
+    }
+    let path_val = std.sys.Env.var("PATH") ?? ""
+    for dir in std.path.split_paths(path_val) {
+        if dir.is_empty() {
+            continue
+        }
+        let cand = std.path.join(dir, name)
+        let exists = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }
+        if exists {
+            let resolved = std.sys.Fs.resolve(cand) catch { std.sys.IoError { .. } => cand.clone() }
+            return .Some(resolved)
+        }
+    }
+    .None
+}
+
+pub fn is_unsandboxed() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("ZERO_UNSANDBOXED") ?? "") == "1"
+}
+
+pub fn require_bwrap() -> str needs { std.sys.Env, std.sys.Fs } fails { ZeroError } {
+    match find_in_path("bwrap") {
+        .Some(p) => p,
+        .None => fail env_err("bwrap (bubblewrap) not found on PATH; install bubblewrap (e.g. 'pacman -S bubblewrap' or 'apt install bubblewrap'), or set ZERO_UNSANDBOXED=1 for development only"),
+    }
+}
+
+pub fn resolve_blood_browser() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("ZERO_BLOOD_BROWSER_BIN") {
+        .Some(p) if !p.is_empty() => find_in_path(p),
+        _ => find_in_path("blood-browser"),
+    }
+}
+
+pub fn provider_binary(provider: str) -> str needs { std.sys.Env } {
+    match provider {
+        "opencode" => match std.sys.Env.var("ZERO_OPENCODE_BIN") {
+            .Some(b) if !b.is_empty() => b,
+            _ => "opencode",
+        },
+        "agy" => match std.sys.Env.var("ZERO_AGY_BIN") {
+            .Some(b) if !b.is_empty() => b,
+            _ => "agy",
+        },
+        "fake" => match std.sys.Env.var("ZERO_FAKE_WORKER_BIN") {
+            .Some(b) if !b.is_empty() => b,
+            _ => "zero-fake-worker",
+        },
+        _ => provider.clone(),
+    }
+}
+
+pub fn provider_model(provider: str, cfg: ZeroConfig) -> str {
+    match provider {
+        "opencode" => cfg.opencode_model.clone(),
+        "agy" => cfg.agy_model.clone(),
+        _ => "",
+    }
+}
+
+fn push_ro_if_exists(mut args: Vec<str>, path: str) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if exists {
+        args.push("--ro-bind")
+        args.push(path.clone())
+        args.push(path.clone())
+    }
+}
+
+fn push_rw_or_dir(mut args: Vec<str>, path: str) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if exists {
+        args.push("--bind")
+        args.push(path.clone())
+        args.push(path.clone())
+    } else {
+        args.push("--dir")
+        args.push(path.clone())
+    }
+}
+
+/// Build a bwrap invocation matching §5 + §5b + spike 4/5 findings.
+/// Never mounts ~/.ssh, ~/.gnupg, ~/.etch, ~/.config/zero, or opencode's service.json / plugins/etch.ts.
+pub fn build_bwrap_args(
+    provider: str,
+    inner_bin_resolved: str,
+    inner_args: Vec<str>,
+    worktree: str,
+    home: str,
+    agents_dir: str,
+    mount_opencode_agents: bool,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let args = Vec.new<str>()
+    args.push("--ro-bind")
+    args.push("/usr")
+    args.push("/usr")
+    args.push("--symlink")
+    args.push("usr/bin")
+    args.push("/bin")
+    args.push("--symlink")
+    args.push("usr/lib")
+    args.push("/lib")
+    args.push("--symlink")
+    args.push("usr/lib")
+    args.push("/lib64")
+
+    push_ro_if_exists(mut args, "/etc/ld.so.cache")
+    push_ro_if_exists(mut args, "/etc/resolv.conf")
+    push_ro_if_exists(mut args, "/etc/nsswitch.conf")
+    push_ro_if_exists(mut args, "/etc/hosts")
+    push_ro_if_exists(mut args, "/etc/ssl")
+    push_ro_if_exists(mut args, "/etc/ca-certificates")
+    push_ro_if_exists(mut args, "/etc/fonts")
+
+    args.push("--proc")
+    args.push("/proc")
+    args.push("--dev")
+    args.push("/dev")
+    args.push("--tmpfs")
+    args.push("/tmp")
+    args.push("--tmpfs")
+    args.push(home.clone())
+
+    let local_dir = std.path.join(home, ".local")
+    let local_bin = std.path.join(local_dir, "bin")
+    args.push("--dir")
+    args.push(local_dir.clone())
+    args.push("--dir")
+    args.push(local_bin.clone())
+
+    // Mount Blood Browser CLI read-only inside tmpfs HOME/.local/bin (§5b v0).
+    let bb_target = std.path.join(local_bin, "blood-browser")
+    if resolve_blood_browser() is .Some(bb_path) {
+        args.push("--ro-bind")
+        args.push(bb_path)
+        args.push(bb_target)
+    }
+
+    // Mount provider-specific binary when not under /usr, plus minimal config/state dirs.
+    let mut_inner_prog = inner_bin_resolved.clone()
+    if !inner_bin_resolved.starts_with("/usr/") {
+        let leaf = std.path.file_name(inner_bin_resolved) catch { NotFound { .. } => provider.clone() }
+        let target = std.path.join(local_bin, leaf)
+        args.push("--ro-bind")
+        args.push(inner_bin_resolved.clone())
+        args.push(target.clone())
+        mut_inner_prog = target
+    }
+
+    if provider == "opencode" {
+        let cfg_dir = std.path.join(home, ".config")
+        let oc_cfg_dir = std.path.join(cfg_dir, "opencode")
+        args.push("--dir")
+        args.push(cfg_dir)
+        args.push("--dir")
+        args.push(oc_cfg_dir.clone())
+        // Explicitly ro-bind only config files, omitting plugins/etch.ts and service.json.
+        push_ro_if_exists(mut args, std.path.join(oc_cfg_dir, "opencode.json"))
+        push_ro_if_exists(mut args, std.path.join(oc_cfg_dir, "cli.json"))
+        let share_dir = std.path.join(local_dir, "share")
+        let state_dir = std.path.join(local_dir, "state")
+        args.push("--dir")
+        args.push(share_dir.clone())
+        push_rw_or_dir(mut args, std.path.join(share_dir, "opencode"))
+        args.push("--dir")
+        args.push(state_dir.clone())
+        args.push("--dir")
+        args.push(std.path.join(state_dir, "opencode"))
+    } else if provider == "agy" {
+        let gem_dir = std.path.join(home, ".gemini")
+        args.push("--dir")
+        args.push(gem_dir.clone())
+        push_rw_or_dir(mut args, std.path.join(gem_dir, "antigravity-cli"))
+        push_ro_if_exists(mut args, std.path.join(gem_dir, "config"))
+    }
+
+    // Worktree is the sole read-write repo location.
+    args.push("--bind")
+    args.push(worktree.clone())
+    args.push(worktree.clone())
+
+    if mount_opencode_agents && !agents_dir.is_empty() {
+        let wt_agents = std.path.join(worktree, ".opencode/agents")
+        args.push("--ro-bind")
+        args.push(agents_dir.clone())
+        args.push(wt_agents)
+    }
+
+    args.push("--clearenv")
+    args.push("--setenv")
+    args.push("PATH")
+    args.push("$local_bin:/usr/bin:/bin")
+    args.push("--setenv")
+    args.push("HOME")
+    args.push(home.clone())
+    args.push("--setenv")
+    args.push("LANG")
+    args.push("C.UTF-8")
+    args.push("--setenv")
+    args.push("TERM")
+    args.push("xterm-256color")
+    if provider == "opencode" {
+        args.push("--setenv")
+        args.push("OPENCODE_DISABLE_AUTOUPDATE")
+        args.push("1")
+    }
+    args.push("--chdir")
+    args.push(worktree.clone())
+    args.push(mut_inner_prog)
+    for a in inner_args {
+        args.push(a.clone())
+    }
+    args
+}
+
+pub fn build_worker_invocation(
+    provider: str,
+    task_id: str,
+    role: Role,
+    prompt: str,
+    session_id: str,
+    worktree: str,
+    data_dir: str,
+    cfg: ZeroConfig,
+) -> WorkerInvocation needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let model = provider_model(provider, cfg)
+    let raw_bin = provider_binary(provider)
+    let inner_args = Vec.new<str>()
+    let mut_mount_agents = false
+    if provider == "opencode" {
+        inner_args.push("run")
+        inner_args.push("--standalone")
+        inner_args.push("--format")
+        inner_args.push("json")
+        inner_args.push("--archived")
+        inner_args.push("--title")
+        inner_args.push("zero:$task_id")
+        match role {
+            .Implementer => {
+                inner_args.push("--agent")
+                inner_args.push("zero-implementer")
+                inner_args.push("--auto")
+            },
+            .Explorer => {
+                inner_args.push("--agent")
+                inner_args.push("zero-explorer")
+            },
+        }
+        if !session_id.is_empty() {
+            inner_args.push("--session")
+            inner_args.push(session_id.clone())
+        }
+        if !model.is_empty() {
+            inner_args.push("--model")
+            inner_args.push(model.clone())
+        }
+        inner_args.push(prompt.clone())
+        mut_mount_agents = true
+    } else if provider == "agy" {
+        inner_args.push("--output-format")
+        inner_args.push("json")
+        inner_args.push("--no-server")
+        inner_args.push("--print-timeout")
+        inner_args.push("${cfg.worker_timeout_sec}s")
+        match role {
+            .Implementer => {
+                inner_args.push("--mode")
+                inner_args.push("accept-edits")
+            },
+            .Explorer => {
+                inner_args.push("--mode")
+                inner_args.push("plan")
+            },
+        }
+        if !session_id.is_empty() {
+            inner_args.push("--conversation")
+            inner_args.push(session_id.clone())
+        }
+        if !model.is_empty() {
+            inner_args.push("--model")
+            inner_args.push(model.clone())
+        }
+        // Spike 3: --print consumes the next argv token, so attach with '='.
+        inner_args.push("--print=$prompt")
+    } else {
+        // Generic / fake test provider protocol.
+        inner_args.push("--task")
+        inner_args.push(task_id.clone())
+        inner_args.push("--role")
+        inner_args.push(match role { .Implementer => "implementer", .Explorer => "explorer" })
+        if !session_id.is_empty() {
+            inner_args.push("--session")
+            inner_args.push(session_id.clone())
+        }
+        inner_args.push(prompt.clone())
+    }
+
+    let home = home_dir()?
+    let unsandboxed = is_unsandboxed()
+    if unsandboxed {
+        std.sys.Stdio.eprintln("WARNING: ZERO_UNSANDBOXED=1 — running worker '$provider' WITHOUT bwrap sandbox")
+        let clean_env = Vec.new<str>()
+        clean_env.push("PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}")
+        clean_env.push("HOME=$home")
+        clean_env.push("LANG=C.UTF-8")
+        clean_env.push("TERM=xterm-256color")
+        if provider == "opencode" {
+            clean_env.push("OPENCODE_DISABLE_AUTOUPDATE=1")
+        }
+        return WorkerInvocation {
+            program: raw_bin,
+            args: inner_args,
+            env: .Some(clean_env),
+            model: model,
+            cwd: worktree.clone(),
+            unsandboxed: true,
+            created_opencode_dir: false,
+            created_agents_dir: false,
+        }
+    }
+
+    let bwrap_bin = require_bwrap()?
+    let .Some(inner_resolved) = find_in_path(raw_bin) else {
+        fail env_err("worker binary '$raw_bin' for provider '$provider' not found on PATH")
+    }
+    let agents_dir = if mut_mount_agents {
+        ensure_opencode_agents_dir(data_dir)?
+    } else {
+        ""
+    }
+    let oc_dir = std.path.join(worktree, ".opencode")
+    let oc_agents = std.path.join(oc_dir, "agents")
+    let created_oc = mut_mount_agents && !(std.sys.Fs.exists(oc_dir) catch { std.sys.IoError { .. } => false })
+    let created_ag = mut_mount_agents && !(std.sys.Fs.exists(oc_agents) catch { std.sys.IoError { .. } => false })
+    let bwrap_args = build_bwrap_args(provider, inner_resolved, inner_args, worktree, home, agents_dir, mut_mount_agents)
+    WorkerInvocation {
+        program: bwrap_bin,
+        args: bwrap_args,
+        env: .None,
+        model: model,
+        cwd: worktree.clone(),
+        unsandboxed: false,
+        created_opencode_dir: created_oc,
+        created_agents_dir: created_ag,
+    }
+}
+
+pub fn parse_retry_after_ms(text: str) -> Option<i64> {
+    let lower = std.text.ascii_lower_str(text)
+    let key = "retry-after:"
+    let pos = lower.find(key) catch { NotFound { .. } => return .None }
+    let after = lower[pos + key.len()..lower.len()].trim()
+    let digits = ""
+    for ch in std.bytes.of_str(after).view_of() {
+        if ch >= '0' && ch <= '9' {
+            let one = Vec.new<u8>()
+            one.push(ch)
+            let p = std.text.from_utf8(one) catch { Malformed { .. } => break }
+            digits.push(p)
+        } else {
+            break
+        }
+    }
+    if digits.is_empty() {
+        return .None
+    }
+    let secs = std.num.parse_u64(digits) catch { Malformed { .. } | std.Overflow { .. } => return .None }
+    if secs == 0 { .None } else { .Some(secs.to_i64() * 1000) }
+}
+
+pub fn classify_error(text: str, exit_code: i64, timed_out: bool) -> OutcomeKind {
+    if timed_out {
+        return .Timeout
+    }
+    let lower = std.text.ascii_lower_str(text)
+    if lower.contains("authentication required")
+        || lower.contains("authentication failed")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid api key")
+        || lower.contains("status 401")
+        || lower.contains("http 401")
+        || lower.contains("error 401")
+    {
+        return .Auth
+    }
+    if lower.contains("insufficient_quota")
+        || lower.contains("quota exceeded")
+        || lower.contains("quota exhausted")
+        || lower.contains("billing")
+    {
+        return .Quota
+    }
+    if lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("retry-after")
+        || lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("error 429")
+        || lower.contains("\"429\"")
+    {
+        return .RateLimited
+    }
+    if exit_code != 0 {
+        .Crash
+    } else {
+        .Ok
+    }
+}
+
+pub fn parse_opencode_result(stdout: str, stderr: str, exit_code: i64, timed_out: bool) -> WorkerResult {
+    let session_id = ""
+    let err_msg = ""
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || !trimmed.starts_with("{") {
+            continue
+        }
+        let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+        if (cur.opt_str("sessionID") catch { std.json.Bad { .. } => .None }) is .Some(sid) && !sid.is_empty() {
+            session_id = sid.clone()
+        } else if (cur.opt_str("session_id") catch { std.json.Bad { .. } => .None }) is .Some(sid) && !sid.is_empty() {
+            session_id = sid.clone()
+        }
+        let ev_type = (cur.opt_str("type") catch { std.json.Bad { .. } => .None }) ?? ""
+        if ev_type == "error" {
+            if (cur.opt_field("error") catch { std.json.Bad { .. } => .None }) is .Some(ec) {
+                let et = (ec.opt_str("type") catch { std.json.Bad { .. } => .None }) ?? ""
+                let em = (ec.opt_str("message") catch { std.json.Bad { .. } => .None }) ?? ""
+                err_msg = if !et.is_empty() { "$et: $em" } else { em.clone() }
+            }
+        }
+    }
+    let combined = "$err_msg\n$stderr\n$stdout"
+    let outcome: OutcomeKind = if timed_out {
+        .Timeout
+    } else if exit_code != 0 || !err_msg.is_empty() {
+        classify_error(combined, if exit_code == 0 { 1 } else { exit_code }, false)
+    } else {
+        .Ok
+    }
+    let summary = if !err_msg.is_empty() { err_msg } else { tail_bytes_utf8(stderr.trim(), 400) }
+    WorkerResult {
+        session_id: session_id,
+        outcome: outcome,
+        retry_after_ms: parse_retry_after_ms(combined),
+        summary: summary,
+    }
+}
+
+pub fn parse_agy_result(stdout: str, stderr: str, exit_code: i64, timed_out: bool) -> WorkerResult {
+    let session_id = ""
+    let err_msg = ""
+    let status_str = ""
+    let trimmed = stdout.trim()
+    // Find last JSON object line (agy prints human Error: lines before the JSON envelope).
+    let json_line = ""
+    for line in trimmed.lines() {
+        let lt = line.trim()
+        if lt.starts_with("{") && lt.ends_with("}") {
+            json_line = lt.clone()
+        }
+    }
+    if !json_line.is_empty() {
+        let cur = std.json.Cursor.new(std.bytes.of_str(json_line).view_of())
+        if (cur.opt_str("conversation_id") catch { std.json.Bad { .. } => .None }) is .Some(cid) && !cid.is_empty() {
+            session_id = cid.clone()
+        }
+        status_str = (cur.opt_str("status") catch { std.json.Bad { .. } => .None }) ?? ""
+        err_msg = (cur.opt_str("error") catch { std.json.Bad { .. } => .None }) ?? ""
+    }
+    let failed = exit_code != 0 || status_str == "ERROR" || !err_msg.is_empty()
+    let combined = "$err_msg\n$stderr\n$stdout"
+    let outcome: OutcomeKind = if timed_out {
+        .Timeout
+    } else if failed {
+        classify_error(combined, if exit_code == 0 { 1 } else { exit_code }, false)
+    } else {
+        .Ok
+    }
+    let summary = if !err_msg.is_empty() { err_msg } else { tail_bytes_utf8(stderr.trim(), 400) }
+    WorkerResult {
+        session_id: session_id,
+        outcome: outcome,
+        retry_after_ms: parse_retry_after_ms(combined),
+        summary: summary,
+    }
+}
+
+pub fn parse_worker_result(
+    provider: str,
+    stdout: str,
+    stderr: str,
+    exit_code: i64,
+    timed_out: bool,
+) -> WorkerResult {
+    match provider {
+        "opencode" => parse_opencode_result(stdout, stderr, exit_code, timed_out),
+        "agy" => parse_agy_result(stdout, stderr, exit_code, timed_out),
+        _ => parse_opencode_result(stdout, stderr, exit_code, timed_out),
+    }
+}
