@@ -3,7 +3,8 @@
 > **Target Language:** Blood  
 > **Host OS:** Linux (Omarchy / systemd --user, lid-closed headless operation)  
 > **Memory Layer:** Etch (`tryetch.site`) — local-only, deterministic session/decision capture (4 ms hook, no daemon)  
-> **Workers:** Headless CLI agents (`opencode run`, `agy`, local Ollama fallback)
+> **Workers:** Headless CLI agents (`opencode run`, `agy`, local Ollama fallback)  
+> **Headless Browser:** Blood Browser (Context.dev, written in Blood — single ~26 MB binary; CLI, HTTP service, CDP, WebDriver, MCP; no Chromium)
 
 ---
 
@@ -66,6 +67,7 @@ Workers are dispatched through a strict **3-stage pipeline** enforced in Blood:
 ### C. Software Factory Feedback Loop (Per-Project Self-Improvement)
 - Every managed repository stores its factory config and rules in `.zero/` (e.g., `factory.yaml`, project `AGENTS.md`, or `SKILL.md`).
 - **Verification Gate:** Every subtask must pass the repo's configured build/test/lint command inside its worktree before its diff is queued for review.
+- **UI Evidence & Browser:** **Blood Browser** (`blood-browser`, installed locally) is Zero's default headless browser — available to workers as a CLI/MCP tool and, when configured, capturing UI evidence (screenshot / HTML / Markdown) into the review for web-facing repos. No Chromium dependency; verify commands may still use their own tooling.
 - **Retrospective Loop:** On pass (or repeated failure), a lightweight extractor reads the `git diff` + test output, records the lesson via Etch, and proposes updates to that project's `AGENTS.md` / `SKILL.md` so the factory improves per project over time.
 
 ---
@@ -89,3 +91,4 @@ Do **not** build the mobile UI, custom knowledge graph, or dashboard yet. Ship o
 - **Fail Loudly:** Never swallow subprocess exit codes, `git worktree` errors, or `etch` hook failures.
 - **Small, Verifiable Steps:** Make atomic changes per subtask and always run the local build/test gate before reporting completion.
 - **No Unapproved Scope:** Do not add cloud telemetry, paid-API-only dependencies, or enterprise auth features.
+- **Browser:** Use **Blood Browser** (`blood-browser`) as the default headless browser instead of bundling Chromium/Playwright browsers.

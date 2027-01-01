@@ -8,8 +8,8 @@
 
 ## 0. Scope split
 
-- **v0 (`zero-core`):** single worker per task, one worktree per task, verification gate, retry-with-feedback, approve/reject, Etch pre/post-flight, deterministic retro, SQLite state, local CLI, sandboxed workers.
-- **v0.1:** strict-JSON planner + read-only explorer fan-out, `zero daemon` + HTTP API via `tailscale serve`, `ntfy` push, `zero init`/lesson promotion.
+- **v0 (`zero-core`):** single worker per task, one worktree per task, verification gate, retry-with-feedback, approve/reject, Etch pre/post-flight, deterministic retro, SQLite state, local CLI, sandboxed workers, Blood Browser CLI mounted into the worker sandbox.
+- **v0.1:** strict-JSON planner + read-only explorer fan-out, `zero daemon` + HTTP API via `tailscale serve`, `ntfy` push, `zero init`/lesson promotion, optional browser evidence block in `.zero/factory.yaml` + daemon-managed browser/CDP service.
 - **v0.2:** parallel implementers + integration stage, Ollama adapter, egress-restricted sandbox.
 - **Not in scope at all (for now):** mobile PWA code, custom knowledge graph, dashboard, multi-user, cloud telemetry, paid-only providers.
 
@@ -129,7 +129,7 @@ workers: [opencode, agy]   # ordered fallback chain; default if omitted
 - **Required:** `verify` with at least one command. If `.zero/factory.yaml` is missing or invalid, `zero run` refuses *before* creating a worktree, prints the expected template, and exits 3.
 - **Execution:** each command runs via `/bin/sh -c` with cwd = worktree and the normal trusted environment (build caches/toolchains must work). stdout+stderr go to `verify-<attempt>-<name>.log`. Commands stop at the first non-zero exit or timeout; either is a gate failure.
 - **Trust boundary:** verify commands are trusted (repo owner authored). Workers are untrusted and sandboxed (§5).
-- **Defaults:** `retry.max_attempts` 2; `workers` `[opencode, agy]`; per-command timeout 300 s.
+- **Defaults:** `retry.max_attempts` 2; `workers` `[opencode, agy]`; per-command timeout 300 s. Optional `browser:` evidence block is defined in §5b (v0.1).
 
 ---
 
@@ -161,12 +161,44 @@ Workers are untrusted; verification commands are not.
 - Run worker inside `bwrap` with:
   - read-only system dirs: `/usr`, `/bin`, `/lib`, `/lib64`, `/etc` (minimal)
   - read-write: task worktree only
-  - read-only/read-write: only the provider's own config/state dirs needed to authenticate and run (per-adapter list; `~/.config/opencode`, its state dir, etc.)
+  - read-only/read-write: only the provider's own config/state dirs needed to authenticate and run (per-adapter list; `~/.config/opencode`, its state dir, etc.) and the `blood-browser` binary (§5b)
   - tmpfs `HOME` and `/tmp` (or worktree-local temp) so nothing else in `~` is visible
   - hidden: `~/.ssh`, `~/.gnupg`, `~/.etch`, `~/.config/zero`, other repos — never bind-mounted
   - environment whitelist: `PATH`, `HOME`, `LANG`, `TERM` (+ provider-required vars only)
 - **If `bwrap` is missing:** `zero run` fails loudly with install instructions. Development escape hatch only: `ZERO_UNSANDBOXED=1`, printed loudly.
 - **Known limit (v0):** network egress is not restricted (workers must reach model endpoints). Accept and record; v0.2 considers a localhost proxy.
+
+---
+
+## 5b. Headless browser — Blood Browser
+
+**Blood Browser** (`https://bloodbrowser.context.dev/`, Context.dev) is Zero's default headless browser: a 26 MB single binary written in Blood (no Chromium inside), with CLI (`html`, `text`, `markdown`, `links`, `tables`, `screenshot`, `pdf`, `eval`, `extract`), HTTP worker service, CDP, WebDriver, and MCP server. Page JavaScript runs in an isolated process with compiler-checked effects (page code cannot open files or sockets).
+
+- **Installed:** `blood-browser 0.1.14` at `~/.local/bin/blood-browser` (already on PATH; installed 2027-01-01 via the official `install.sh`). Host check: `blood-browser doctor`.
+- **Role split:** workers use it as a tool; the daemon optionally collects UI evidence; repos' own verify commands may still call Chromium/Playwright if their tests require it.
+
+### Stages
+
+- **v0 (worker tool):** bind the `blood-browser` binary read-only into the `bwrap` worker sandbox so implementers/explorers can call one-shot commands (`blood-browser screenshot <url> -o <worktree>/ui.png`, `html`, `text`, `markdown`, `eval`, `extract`) against a dev server the worker started or that is already running. Outputs land in the worktree (or stdout) — no long-running service needed. The adapter's sandbox profile gets the binary mount plus any required font/cert paths.
+- **v0.1 (UI evidence + service):**
+  - Optional `.zero/factory.yaml` block:
+    ```yaml
+    browser:
+      url: "http://127.0.0.1:3000/"     # app URL (localhost implied http)
+      wait_for: "main"                   # optional selector/text wait
+      screenshot: true                   # saved to artifacts/ui.png
+      extract: '{"title":"h1"}'         # optional spec -> artifacts/ui.json
+    ```
+    After the gate passes, the daemon captures evidence into `~/.local/share/zero/tasks/<id>/` before `review_ready`; capture failure is a loud gate failure (config said to do it). No `browser:` block → nothing runs.
+  - Daemon-managed service for multi-step browsing: `blood-browser serve --cdp --port 127.0.0.1:9222 --workers 2` (or `serve --mcp`) started only while a browser-needing worker runs, token-protected (`--token` / env, stored in `~/.config/zero/config.yaml` 0600), bound to loopback only — never exposed beyond localhost/tailnet.
+
+### Constraints & limits
+
+- **Loopback only.** Never expose a browser listener externally; HTTP service rejects `file://` URLs. Docs state workers are not a security boundary — keep the browser inside our sandbox/loopback setup.
+- **Not full Chromium:** JS/DOM/CSS coverage is incomplete; video/audio don't play; CDP/WebDriver are partial (some commands ack without effect). Treat screenshots/extraction as *evidence*, not proof — a repo that needs exact Chromium behavior keeps its own test stack. Check narrow/desktop viewports and confirm effects on real pages.
+- **Page safety:** page code cannot touch files/sockets (Blood compiler-checks that) — good fit for running untrusted pages, but still don't hand it secrets via page URLs/forms.
+- **Fonts:** servers without fonts render differently — ensure fonts exist in the sandbox (or host) where screenshots matter.
+- **TLS:** Blood's own TLS is unaudited per the docs — acceptable for local loopback evidence; keep credentialed/hostile-site browsing out of v0 and verify the host profile in the spike.
 
 ---
 
@@ -255,7 +287,7 @@ Workers are untrusted; verification commands are not.
 
 ## 10. Observability & fail-loudly
 
-- **Artifacts per task:** `prompt.md`, per-attempt worker output, `verify-<n>-<name>.log`, `diff.patch` (generated at review/fail time via `git diff base_commit`), `retro.md`.
+- **Artifacts per task:** `prompt.md`, per-attempt worker output, `verify-<n>-<name>.log`, `diff.patch` (generated at review/fail time via `git diff base_commit`), `retro.md`, plus `ui.png`/`ui.json`/`ui.md` when the browser evidence block ran (§5b).
 - **Every subprocess records:** command, exit code, duration, stderr tail (≤4 KiB) into `task_events`. No exit code is ignored anywhere.
 - **`zero run` exit codes:** `0` review_ready, `1` failed, `2` blocked, `3` usage/config/environment error (missing factory.yaml, missing bwrap, etch pre-flight failure, etc.).
 - **`zero logs <id>`** prints artifact dir and the tail of the latest worker/verify log.
@@ -291,3 +323,4 @@ Workers are untrusted; verification commands are not.
 2. **opencode:** prompt input (argv vs stdin), agent config path + how to define `zero-implementer`/`zero-explorer` permissions, `--server` / warm-server behavior (`opencode serve` availability), `--session` continuation in `run`, `--format json` event schema, and what a rate-limit error looks like.
 3. **agy:** `--mode` permission semantics, `--output-format json` shape, rate-limit error shape, session resume flag.
 4. **bwrap profile:** minimal mounts that let opencode/agy authenticate and run while hiding `~/.ssh`, `~/.gnupg`, `~/.etch`, `~/.config/zero`.
+5. **Blood Browser × sandbox:** `blood-browser 0.1.14` is installed; verify `doctor`, a localhost screenshot/extract inside bwrap (fonts, certs, `/tmp` needs), whether the CLI needs any state dir, and later `serve --cdp` token mode. Confirm no network-restriction surprise in v0.
