@@ -1,0 +1,554 @@
+namespace zero_core
+
+pub const ROUTE_HEALTH: u32 = 1
+pub const ROUTE_TASKS_LIST: u32 = 2
+pub const ROUTE_TASK_GET: u32 = 3
+pub const ROUTE_TASK_DIFF: u32 = 4
+pub const ROUTE_TASK_LOGS: u32 = 5
+pub const ROUTE_TASK_CREATE: u32 = 6
+pub const ROUTE_TASK_APPROVE: u32 = 7
+pub const ROUTE_TASK_REJECT: u32 = 8
+pub const ROUTE_TASK_CANCEL: u32 = 9
+
+pub const MAX_API_EVENTS: u64 = 50
+
+/// Accept only loopback Host headers (`127.0.0.1`, `localhost`, `[::1]`, with optional `:port`).
+pub fn is_loopback_host(raw_host: str) -> bool {
+    let h = std.text.ascii_lower_str(raw_host.trim())
+    if h.is_empty() {
+        return false
+    }
+    if h.starts_with("[::1]") {
+        let rest = h[5..h.len()]
+        return rest.is_empty() || is_valid_host_port(rest)
+    }
+    if h.starts_with("127.0.0.1") {
+        let rest = h[9..h.len()]
+        return rest.is_empty() || is_valid_host_port(rest)
+    }
+    if h.starts_with("localhost") {
+        let rest = h[9..h.len()]
+        return rest.is_empty() || is_valid_host_port(rest)
+    }
+    false
+}
+
+fn is_valid_host_port(rest: str) -> bool {
+    if !rest.starts_with(":") || rest.len() < 2 {
+        return false
+    }
+    let port_str = rest[1..rest.len()]
+    let p = std.num.parse_u64(port_str) catch {
+        Malformed { .. } | std.Overflow { .. } => return false,
+    }
+    p > 0 && p <= 65535
+}
+
+pub fn json_err_response(status: u16, msg: str) -> http.Response {
+    http.Response.text(status, "{\"error\":${json_escape(msg)}}").with_content_type("application/json")
+}
+
+pub fn json_ok_raw(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+fn map_zero_err_status(err: ZeroError) -> u16 {
+    let m = err.msg
+    if m.starts_with("task not found:") {
+        return 404
+    }
+    if m.contains("expected 'review_ready'")
+        || m.contains("already terminal")
+        || m.contains("uncommitted changes")
+        || m.contains("moved from")
+        || m.contains("is on branch")
+        || m.contains("no diff.patch")
+    {
+        return 409
+    }
+    if err.code == EXIT_ENV_ERROR {
+        return 400
+    }
+    500
+}
+
+fn zero_err_response(err: ZeroError) -> http.Response {
+    json_err_response(map_zero_err_status(err), err.msg)
+}
+
+fn task_json(t: Task) -> str {
+    let fin = match t.finished_at_ms {
+        .Some(v) => "$v",
+        .None => "null",
+    }
+    "{\"id\":${json_escape(t.id)},\"repo\":${json_escape(t.repo)},\"prompt\":${json_escape(t.prompt)},\"status\":${json_escape(t.status)},\"branch\":${json_escape(t.branch)},\"worktree\":${json_escape(t.worktree)},\"base_branch\":${json_escape(t.base_branch)},\"base_commit\":${json_escape(t.base_commit)},\"attempt\":${t.attempt},\"max_attempts\":${t.max_attempts},\"blocked_until_ms\":${t.blocked_until_ms},\"created_at_ms\":${t.created_at_ms},\"updated_at_ms\":${t.updated_at_ms},\"finished_at_ms\":$fin,\"error\":${json_escape(t.error)}}"
+}
+
+fn tasks_list_json(tasks: Vec<Task>) -> str {
+    let out = "{\"tasks\":["
+    for i in 0..tasks.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(task_json(tasks[i]))
+    }
+    out.push("]}")
+    out
+}
+
+fn task_detail_json(t: Task, events: Vec<TaskEvent>) -> str {
+    let fin = match t.finished_at_ms {
+        .Some(v) => "$v",
+        .None => "null",
+    }
+    let start: u64 = if events.len() > MAX_API_EVENTS { events.len() - MAX_API_EVENTS } else { 0 }
+    let out = "{\"id\":${json_escape(t.id)},\"repo\":${json_escape(t.repo)},\"prompt\":${json_escape(t.prompt)},\"status\":${json_escape(t.status)},\"branch\":${json_escape(t.branch)},\"worktree\":${json_escape(t.worktree)},\"base_branch\":${json_escape(t.base_branch)},\"base_commit\":${json_escape(t.base_commit)},\"attempt\":${t.attempt},\"max_attempts\":${t.max_attempts},\"blocked_until_ms\":${t.blocked_until_ms},\"created_at_ms\":${t.created_at_ms},\"updated_at_ms\":${t.updated_at_ms},\"finished_at_ms\":$fin,\"error\":${json_escape(t.error)},\"events\":["
+    for i in start..events.len() {
+        if i > start {
+            out.push(",")
+        }
+        let ev = events[i]
+        out.push("{\"id\":${ev.id},\"ts_ms\":${ev.ts_ms},\"kind\":${json_escape(ev.kind)},\"data_json\":${json_escape(ev.data_json)}}")
+    }
+    out.push("]}")
+    out
+}
+
+fn parse_create_task_body(body: [u8]) -> (str, str) fails { ZeroError } {
+    let text = std.text.from_utf8_slice(body) catch {
+        Malformed { .. } => fail env_err("request body must be valid UTF-8 JSON"),
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") {
+        fail env_err("request body must be a JSON object")
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let kind = cur.kind() catch {
+        e => fail env_err("invalid JSON: ${e.format()}"),
+    }
+    if kind != .Object {
+        fail env_err("request body must be a JSON object")
+    }
+    let repo_node = cur.field("repo") catch {
+        _ => fail env_err("missing required field 'repo'"),
+    }
+    let repo = repo_node.as_str() catch {
+        _ => fail env_err("field 'repo' must be a string"),
+    }
+    let prompt_node = cur.field("prompt") catch {
+        _ => fail env_err("missing required field 'prompt'"),
+    }
+    let prompt = prompt_node.as_str() catch {
+        _ => fail env_err("field 'prompt' must be a string"),
+    }
+    if repo.trim().is_empty() {
+        fail env_err("field 'repo' must be non-empty")
+    }
+    if prompt.trim().is_empty() {
+        fail env_err("field 'prompt' must be non-empty")
+    }
+    (repo.clone(), prompt.clone())
+}
+
+fn parse_reject_body(body: [u8]) -> bool fails { ZeroError } {
+    if body.is_empty() {
+        return false
+    }
+    let text = std.text.from_utf8_slice(body) catch {
+        Malformed { .. } => fail env_err("request body must be valid UTF-8 JSON"),
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    if !trimmed.starts_with("{") {
+        fail env_err("request body must be a JSON object")
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let kind = cur.kind() catch {
+        e => fail env_err("invalid JSON: ${e.format()}"),
+    }
+    if kind != .Object {
+        fail env_err("request body must be a JSON object")
+    }
+    match cur.opt_field("cleanup") catch { e => fail env_err("invalid 'cleanup': ${e.format()}") } {
+        .Some(c) => c.as_bool() catch { _ => fail env_err("field 'cleanup' must be a boolean") },
+        .None => false,
+    }
+}
+
+pub fn register_api_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/health", ROUTE_HEALTH)?
+    b.add(.Get, "/api/tasks", ROUTE_TASKS_LIST)?
+    b.add(.Post, "/api/tasks", ROUTE_TASK_CREATE)?
+    b.add(.Get, "/api/tasks/{id}", ROUTE_TASK_GET)?
+    b.add(.Get, "/api/tasks/{id}/diff", ROUTE_TASK_DIFF)?
+    b.add(.Get, "/api/tasks/{id}/logs", ROUTE_TASK_LOGS)?
+    b.add(.Post, "/api/tasks/{id}/approve", ROUTE_TASK_APPROVE)?
+    b.add(.Post, "/api/tasks/{id}/reject", ROUTE_TASK_REJECT)?
+    b.add(.Post, "/api/tasks/{id}/cancel", ROUTE_TASK_CANCEL)?
+}
+
+pub service ZeroApiCtx {
+    fn config() -> ZeroConfig;
+    fn notify_worker();
+}
+
+pub fn handle_api_request(
+    req: http.Request,
+    zero_cfg: ZeroConfig,
+) -> http.Response needs { std.sys.Host } {
+    // 1. Loopback-only Host check (before auth/routing).
+    let host = req.header("host") ?? ""
+    if !is_loopback_host(host) {
+        return json_err_response(403, "forbidden host header")
+    }
+    // 2. Constant-time bearer token check on every /api/* route.
+    let expected = zero_cfg.api_token.expose()
+    if expected.trim().is_empty() {
+        return json_err_response(503, "daemon api token is not configured")
+    }
+    let .Some(candidate) = req.bearer() else {
+        return json_err_response(401, "missing bearer token")
+    }
+    if !zero_cfg.api_token.eq_str(candidate) {
+        return json_err_response(401, "invalid bearer token")
+    }
+    // 3. Body size cap (redundant with http.Config.max_body for in-memory callers).
+    let body = req.body_bytes()
+    if body.len() > MAX_API_BODY_BYTES {
+        return json_err_response(413, "request body too large")
+    }
+
+    let rid = req.route_id()
+    if rid == 0 {
+        return json_err_response(404, "not found")
+    }
+    if rid == ROUTE_HEALTH {
+        return json_ok_raw(200, "{\"ok\":true}")
+    }
+
+    let db_path = std.path.join(zero_cfg.data_dir, "zero.db")
+    let store = Store.open(db_path) catch { e => return zero_err_response(e) }
+    defer store.close()
+
+    if rid == ROUTE_TASKS_LIST {
+        let tasks = store.list_tasks() catch { e => return zero_err_response(e) }
+        return json_ok_raw(200, tasks_list_json(tasks))
+    }
+    if rid == ROUTE_TASK_CREATE {
+        let (repo, prompt) = parse_create_task_body(body) catch { e => return zero_err_response(e) }
+        let sub = submit_task_unlocked(mut store, zero_cfg, repo, prompt) catch {
+            e => return zero_err_response(e),
+        }
+        return json_ok_raw(201, "{\"id\":${json_escape(sub.task_id)},\"status\":${json_escape(sub.status)}}")
+    }
+
+    let .Some(tid) = req.param(0) else {
+        return json_err_response(400, "missing task id")
+    }
+    if rid == ROUTE_TASK_GET {
+        let task_opt = store.get_task(tid) catch { e => return zero_err_response(e) }
+        let .Some(task) = task_opt else {
+            return json_err_response(404, "task not found: $tid")
+        }
+        let events = store.get_events(tid) catch { e => return zero_err_response(e) }
+        return json_ok_raw(200, task_detail_json(task, events))
+    }
+    if rid == ROUTE_TASK_DIFF {
+        let diff = diff_task_unlocked(mut store, zero_cfg.data_dir, tid) catch {
+            e => return zero_err_response(e),
+        }
+        return json_ok_raw(200, "{\"id\":${json_escape(tid)},\"diff\":${json_escape(diff)}}")
+    }
+    if rid == ROUTE_TASK_LOGS {
+        let info = logs_task_unlocked(mut store, zero_cfg.data_dir, tid) catch {
+            e => return zero_err_response(e),
+        }
+        return json_ok_raw(200, "{\"id\":${json_escape(tid)},\"artifacts\":${json_escape(info.artifacts_dir)},\"latest\":${json_escape(info.latest_path)},\"tail\":${json_escape(info.tail)}}")
+    }
+    if rid == ROUTE_TASK_APPROVE {
+        let msg = approve_task_unlocked(mut store, tid) catch {
+            e => return zero_err_response(e),
+        }
+        return json_ok_raw(200, "{\"id\":${json_escape(tid)},\"status\":\"approved\",\"message\":${json_escape(msg.trim())}}")
+    }
+    if rid == ROUTE_TASK_REJECT {
+        let cleanup = parse_reject_body(body) catch { e => return zero_err_response(e) }
+        let msg = reject_task_unlocked(mut store, tid, cleanup) catch {
+            e => return zero_err_response(e),
+        }
+        return json_ok_raw(200, "{\"id\":${json_escape(tid)},\"status\":\"rejected\",\"message\":${json_escape(msg.trim())}}")
+    }
+    if rid == ROUTE_TASK_CANCEL {
+        let msg = cancel_task_unlocked(mut store, tid) catch {
+            e => return zero_err_response(e),
+        }
+        return json_ok_raw(200, "{\"id\":${json_escape(tid)},\"message\":${json_escape(msg.trim())}}")
+    }
+    json_err_response(404, "not found")
+}
+
+pub layer ZeroApp: http.App needs { ZeroApiCtx, std.sys.Host } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_api_routes(mut b)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let cfg = ZeroApiCtx.config()
+        let resp = handle_api_request(req, cfg)
+        if req.route_id() == ROUTE_TASK_CREATE && resp.status == 201 {
+            ZeroApiCtx.notify_worker()
+        }
+        resp
+    }
+}
+
+fn daemon_worker_loop(
+    db_path: str,
+    zero_cfg: ZeroConfig,
+    wenv: WorkerEnv,
+    stopping: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_rx: std.sync.Channel<u8>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    loop {
+        let stop_now = std.sync.Shared.with(stopping) { flag => flag.load(.Acquire) }
+        if stop_now {
+            break
+        }
+        let next_tid: Option<str> = {
+            let store = Store.open(db_path) catch {
+                e => {
+                    std.sys.Stdio.eprintln("daemon worker db error: ${e.msg}")
+                    break
+                },
+            }
+            defer store.close()
+            let _ = store.requeue_due_blocked(now_ms()) catch {
+                e => {
+                    std.sys.Stdio.eprintln("daemon worker unblock error: ${e.msg}")
+                    0u64
+                },
+            }
+            store.next_runnable_queued() catch {
+                e => {
+                    std.sys.Stdio.eprintln("daemon worker queue error: ${e.msg}")
+                    .None
+                },
+            }
+        }
+        if next_tid is .Some(tid) {
+            let store = Store.open(db_path) catch {
+                e => {
+                    std.sys.Stdio.eprintln("daemon worker open error: ${e.msg}")
+                    continue
+                },
+            }
+            let sum_res = try execute_queued_task(mut store, db_path, zero_cfg, wenv, tid)
+            store.close()
+            match sum_res {
+                .Ok(sum) => std.sys.Stdio.eprintln("daemon: task ${sum.task_id} -> ${sum.status}"),
+                .Err(e) => std.sys.Stdio.eprintln("daemon: task $tid error: ${e.msg}"),
+            }
+            continue
+        }
+        // Sleep without busy-spinning until notified or earliest blocked wake time (capped at 2s).
+        let wait_ms: i64 = {
+            let store = Store.open(db_path) catch {
+                e => {
+                    std.sys.Stdio.eprintln("daemon worker db error: ${e.msg}")
+                    break
+                },
+            }
+            defer store.close()
+            match store.earliest_blocked_wake() catch {
+                e => {
+                    std.sys.Stdio.eprintln("daemon worker wake query error: ${e.msg}")
+                    .None
+                },
+            } {
+                .Some(wake_at) => {
+                    let delta = wake_at - now_ms()
+                    if delta <= 0 { 10 } else if delta < 2000 { delta } else { 2000 }
+                },
+                .None => 2000,
+            }
+        }
+        let _ = wake_rx.recv_timeout(wait_ms.to_u64() * 1000000)
+    }
+}
+
+pub layer LiveCtx(data_dir: str, api_port: u16, api_token: std.Redacted<str>, worker_timeout_sec: u64, task_timeout_sec: u64, opencode_model: str, agy_model: str, default_workers: Vec<str>, wake: std.sync.Sink<u8>): ZeroApiCtx {
+    fn config() -> ZeroConfig {
+        let ws = Vec.with_capacity<str>(default_workers.len())
+        for w in default_workers {
+            ws.push(w.clone())
+        }
+        ZeroConfig {
+            data_dir: data_dir.clone(),
+            default_workers: ws,
+            worker_timeout_sec: worker_timeout_sec,
+            task_timeout_sec: task_timeout_sec,
+            opencode_model: opencode_model.clone(),
+            agy_model: agy_model.clone(),
+            api_port: api_port,
+            api_token: std.Redacted.new(api_token.expose().to_owned()),
+        }
+    }
+    fn notify_worker() {
+        let _ = wake.try_send(1)
+    }
+}
+
+pub fn run_daemon() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let zero_cfg = load_zero_config() catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.msg}")
+            return e.code
+        },
+    }
+    let wenv = capture_worker_env() catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.msg}")
+            return e.code
+        },
+    }
+    let _ = require_api_token(zero_cfg) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.msg}")
+            return e.code
+        },
+    }
+    let lock = acquire_instance_lock(zero_cfg.data_dir) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.msg}")
+            return e.code
+        },
+    }
+    defer lock.release()
+
+    let db_path = std.path.join(zero_cfg.data_dir, "zero.db")
+    let boot_res: Result<(), ZeroError> = try {
+        let store = Store.open(db_path)?
+        defer store.close()
+        boot_recover(mut store)?
+        ()
+    }
+    if boot_res is .Err(e) {
+        std.sys.Stdio.eprintln("error: daemon boot recovery failed: ${e.msg}")
+        return e.code
+    }
+
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: http.LOOPBACK },
+        port: zero_cfg.api_port,
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: failed to bind 127.0.0.1:${zero_cfg.api_port}: ${e.path}")
+            return EXIT_ENV_ERROR
+        },
+    }
+    defer {
+        let _ = std.sys.Fs.close_quiet(move listener)
+    }
+
+    // Open SignalWatcher BEFORE spawning the worker thread so the worker inherits blocked masks.
+    let sigs = Vec.new<std.sys.Signal>()
+    sigs.push(.Int)
+    sigs.push(.Term)
+    let watcher_res = try {
+        provide { std.sys.Signals.Live } {
+            std.sys.Signals.open(sigs)?
+        }
+    }
+    let watcher = match move watcher_res {
+        .Ok(w) => move w,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: failed to watch SIGINT/SIGTERM: ${e.path}")
+            return EXIT_ENV_ERROR
+        },
+    }
+
+    let stopping = std.sync.Shared.new_atomic<bool>(false)
+    let wake_ch = std.sync.Channel.new<u8>(8)
+    let wake_sink = wake_ch.sink()
+    let options = http.ServeOptions {
+        addr: http.LOOPBACK,
+        config: http.Config { max_body: MAX_API_BODY_BYTES },
+        max_conns: 32,
+        tick_ms: .Some(100),
+        drain_ms: 5000,
+    }
+
+    std.sys.Stdio.eprintln("zero daemon listening on http://127.0.0.1:${zero_cfg.api_port}")
+
+    let worker_stop = std.sync.Shared.share(stopping)
+    let api_sink = std.sync.Sink.share(wake_sink)
+    let api_workers = Vec.with_capacity<str>(zero_cfg.default_workers.len())
+    for w in zero_cfg.default_workers {
+        api_workers.push(w.clone())
+    }
+    let api_dir = zero_cfg.data_dir.clone()
+    let api_oc = zero_cfg.opencode_model.clone()
+    let api_agy = zero_cfg.agy_model.clone()
+    let api_tok = std.Redacted.new(zero_cfg.api_token.expose().to_owned())
+    let api_port = zero_cfg.api_port
+    let wt_sec = zero_cfg.worker_timeout_sec
+    let tt_sec = zero_cfg.task_timeout_sec
+    let api_ctx_sink = std.sync.Sink.share(api_sink)
+
+    scope {
+        let worker = fork {
+            daemon_worker_loop(db_path, zero_cfg, wenv, worker_stop, wake_ch)
+        }
+        let serve_err: Option<str> = try {
+            provide {
+                std.sys.Signals.Live,
+                LiveCtx(
+                    api_dir,
+                    api_port,
+                    api_tok,
+                    wt_sec,
+                    tt_sec,
+                    api_oc,
+                    api_agy,
+                    api_workers,
+                    api_ctx_sink,
+                ),
+                ZeroApp,
+            } {
+                http.serve_on_signals(listener, watcher, options) { _ => http.TickAction.Continue }?
+            }
+            .None
+        } catch {
+            std.sys.IoError { path, .. } => .Some("io error: $path"),
+            http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => .Some("route conflict"),
+        }
+        std.sync.Shared.with(stopping) { flag => flag.store(true, .Release) }
+        let _ = wake_sink.try_send(1)
+        std.sync.Sink.release(move api_ctx_sink)
+        std.sync.Sink.release(move wake_sink)
+        std.sync.Sink.release(move api_sink)
+        std.tasks.Task.join_ok(move worker)
+        std.sync.Channel.release(move wake_ch)
+        std.sync.Shared.release_atomic(move worker_stop)
+        std.sync.Shared.release_atomic(move stopping)
+        let _ = try {
+            provide { std.sys.Signals.Live } {
+                std.sys.Signals.close(move watcher)?
+            }
+        } catch {
+            e => std.sys.Stdio.eprintln("warn: signal watcher close failed: ${e.path}"),
+        }
+        if serve_err is .Some(msg) {
+            std.sys.Stdio.eprintln("error: daemon http server failed: $msg")
+            return EXIT_FAILED
+        }
+    }
+    EXIT_OK
+}

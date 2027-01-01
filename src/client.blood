@@ -1,0 +1,148 @@
+namespace zero_core
+
+fn api_base_url(port: u16) -> str {
+    "http://127.0.0.1:$port"
+}
+
+fn api_extract_error(body: str) -> str {
+    let trimmed = body.trim()
+    if trimmed.starts_with("{") {
+        let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+        if (cur.opt_str("error") catch { std.json.Bad { .. } => .None }) is .Some(msg) && !msg.is_empty() {
+            return msg.clone()
+        }
+    }
+    if trimmed.is_empty() { "daemon error" } else { trimmed.clone() }
+}
+
+/// Probe `GET /api/health`. Returns `.Some(true)` if daemon is reachable and authorized,
+/// `.Some(false)` if no daemon is listening, or fails loudly (exit 3) on 401/403 auth mismatch.
+pub fn probe_daemon(cfg: ZeroConfig) -> bool needs { http.Client } fails { ZeroError } {
+    if cfg.api_token.expose().trim().is_empty() {
+        return false
+    }
+    let url = "${api_base_url(cfg.api_port)}/api/health"
+    let req = http.ClientRequest.get(url)
+        .with_bearer(cfg.api_token.expose()) catch {
+            http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => return false,
+        }
+    let req2 = req.with_timeout(http.ClientTimeout { connect_ms: 500, total_ms: 1000 })
+    let resp = http.Client.execute(req2) catch {
+        e => {
+            let desc = e.describe()
+            if desc.contains("refused") || desc.contains("Connection refused") || desc.contains("ECONNREFUSED") {
+                return false
+            }
+            fail env_err("daemon probe failed: $desc")
+        },
+    }
+    if resp.status == 401 || resp.status == 403 {
+        fail env_err("daemon rejected credentials (HTTP ${resp.status}); check api.token / ZERO_API_TOKEN")
+    }
+    resp.status == 200
+}
+
+pub fn api_post_json(cfg: ZeroConfig, path: str, body: str) -> (u16, str) needs { http.Client } fails { ZeroError } {
+    let url = "${api_base_url(cfg.api_port)}$path"
+    let base = http.ClientRequest.post(url)
+        .with_bearer(cfg.api_token.expose()) catch {
+            _ => fail env_err("invalid bearer token header"),
+        }
+    let req = if body.is_empty() {
+        base.with_json_body("{}")
+    } else {
+        base.with_json_body(body)
+    }
+    let resp = http.Client.execute(req) catch {
+        e => fail env_err("daemon request failed: ${e.describe()}"),
+    }
+    let text = resp.text() catch {
+        e => fail fail_err("failed to read daemon response: ${e.describe()}"),
+    }
+    (resp.status, text)
+}
+
+pub fn api_get_json(cfg: ZeroConfig, path: str) -> (u16, str) needs { http.Client } fails { ZeroError } {
+    let url = "${api_base_url(cfg.api_port)}$path"
+    let req = http.ClientRequest.get(url)
+        .with_bearer(cfg.api_token.expose()) catch {
+            _ => fail env_err("invalid bearer token header"),
+        }
+    let resp = http.Client.execute(req) catch {
+        e => fail env_err("daemon request failed: ${e.describe()}"),
+    }
+    let text = resp.text() catch {
+        e => fail fail_err("failed to read daemon response: ${e.describe()}"),
+    }
+    (resp.status, text)
+}
+
+pub fn client_run_via_daemon(
+    cfg: ZeroConfig,
+    repo: str,
+    prompt: str,
+    detach: bool,
+) -> RunSummary needs { http.Client, std.sys.Clock } fails { ZeroError } {
+    let body = "{\"repo\":${json_escape(repo)},\"prompt\":${json_escape(prompt)}}"
+    let (status, resp_text) = api_post_json(cfg, "/api/tasks", body)?
+    if status != 201 {
+        let code: u8 = if status >= 400 && status < 500 { EXIT_ENV_ERROR } else { EXIT_FAILED }
+        fail ZeroError { code: code, msg: api_extract_error(resp_text) }
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(resp_text).view_of())
+    let task_id = (cur.opt_str("id") catch { std.json.Bad { .. } => .None }) ?? ""
+    if task_id.is_empty() {
+        fail fail_err("daemon returned 201 without task id")
+    }
+    if detach {
+        return RunSummary {
+            exit_code: EXIT_OK,
+            task_id: task_id.clone(),
+            status: "queued",
+            message: "task: $task_id\nstatus: queued",
+        }
+    }
+    loop {
+        let (st, text) = api_get_json(cfg, "/api/tasks/$task_id")?
+        if st != 200 {
+            fail fail_err("daemon status poll failed (HTTP $st): ${api_extract_error(text)}")
+        }
+        let tc = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        let state = (tc.opt_str("status") catch { std.json.Bad { .. } => .None }) ?? ""
+        let wt = (tc.opt_str("worktree") catch { std.json.Bad { .. } => .None }) ?? ""
+        let br = (tc.opt_str("branch") catch { std.json.Bad { .. } => .None }) ?? ""
+        let err = (tc.opt_str("error") catch { std.json.Bad { .. } => .None }) ?? ""
+        let adir = task_artifacts_dir(cfg.data_dir, task_id)
+        if state == "review_ready" {
+            let msg = "task: $task_id\nstatus: review_ready\nworktree: $wt\nbranch: $br\nartifacts: $adir"
+            return RunSummary { exit_code: EXIT_OK, task_id: task_id.clone(), status: "review_ready", message: msg }
+        }
+        if state == "blocked" {
+            return RunSummary { exit_code: EXIT_BLOCKED, task_id: task_id.clone(), status: "blocked", message: err }
+        }
+        if state == "failed" || state == "cancelled" || state == "approved" || state == "rejected" {
+            let msg = "task: $task_id\nstatus: $state\nworktree: $wt\nbranch: $br\nartifacts: $adir${if !err.is_empty() { "\nerror: $err" } else { "" }}"
+            let code: u8 = if state == "approved" { EXIT_OK } else { EXIT_FAILED }
+            return RunSummary { exit_code: code, task_id: task_id.clone(), status: state, message: msg }
+        }
+        std.time.sleep(std.time.millis(250))
+    }
+}
+
+pub fn client_action_via_daemon(
+    cfg: ZeroConfig,
+    path: str,
+    body: str,
+) -> str needs { http.Client } fails { ZeroError } {
+    let (status, resp_text) = api_post_json(cfg, path, body)?
+    if status < 200 || status >= 300 {
+        let code: u8 = if status >= 400 && status < 500 { EXIT_ENV_ERROR } else { EXIT_FAILED }
+        fail ZeroError { code: code, msg: api_extract_error(resp_text) }
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(resp_text).view_of())
+    let msg = (cur.opt_str("message") catch { std.json.Bad { .. } => .None }) ?? resp_text
+    "$msg\n"
+}
