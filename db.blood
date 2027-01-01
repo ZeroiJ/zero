@@ -1,0 +1,566 @@
+namespace zero_core
+
+pub linear struct Store {
+    pub db: bsqlite.Database,
+    pub path: str,
+}
+
+fn db_err(ctx: str, e: bsqlite.Error) -> ZeroError {
+    fail_err("sqlite error ($ctx): ${bsqlite.error_text(e)}")
+}
+
+fn val_str(row: view bsqlite.OutRow, col: u64) -> str {
+    match row.vals.get_view(col) {
+        .Some(v) => bsqlite.OwnedVal.as_str(v) ?? "",
+        .None => "",
+    }
+}
+
+fn val_i64(row: view bsqlite.OutRow, col: u64) -> i64 {
+    match row.vals.get_view(col) {
+        .Some(v) => bsqlite.OwnedVal.as_i64(v) ?? 0,
+        .None => 0,
+    }
+}
+
+fn val_opt_i64(row: view bsqlite.OutRow, col: u64) -> Option<i64> {
+    match row.vals.get_view(col) {
+        .Some(v) => bsqlite.OwnedVal.as_i64(v),
+        .None => .None,
+    }
+}
+
+fn row_to_task(row: view bsqlite.OutRow) -> Task {
+    Task {
+        id: val_str(row, 0).clone(),
+        repo: val_str(row, 1).clone(),
+        repo_hash: val_str(row, 2).clone(),
+        prompt: val_str(row, 3).clone(),
+        base_branch: val_str(row, 4).clone(),
+        base_commit: val_str(row, 5).clone(),
+        branch: val_str(row, 6).clone(),
+        worktree: val_str(row, 7).clone(),
+        status: val_str(row, 8).clone(),
+        attempt: val_i64(row, 9).to_u64(),
+        max_attempts: val_i64(row, 10).to_u64(),
+        cancel_requested: val_i64(row, 11) != 0,
+        created_at_ms: val_i64(row, 12),
+        updated_at_ms: val_i64(row, 13),
+        finished_at_ms: val_opt_i64(row, 14),
+        error: val_str(row, 15).clone(),
+    }
+}
+
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { ZeroError } {
+    db.set_busy_timeout(std.time.millis(5000))
+    let _ = db.exec("PRAGMA journal_mode=WAL;") catch { e => fail db_err("wal", e) }
+    let ddl = """
+CREATE TABLE IF NOT EXISTS tasks(
+  id TEXT PRIMARY KEY,
+  repo TEXT NOT NULL,
+  repo_hash TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  base_branch TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  worktree TEXT NOT NULL,
+  status TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  max_attempts INTEGER NOT NULL,
+  cancel_requested INTEGER NOT NULL DEFAULT 0,
+  active_pid INTEGER NOT NULL DEFAULT 0,
+  merge_commit TEXT NOT NULL DEFAULT '',
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  finished_at_ms INTEGER,
+  error TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS task_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL,
+  ts_ms INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  data_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS worker_runs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  exit_code INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  rate_limited INTEGER NOT NULL,
+  output_path TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provider_state(
+  provider TEXT PRIMARY KEY,
+  blocked_until_ms INTEGER NOT NULL,
+  strike_count INTEGER NOT NULL,
+  last_error TEXT NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS lessons(
+  hash TEXT PRIMARY KEY,
+  repo TEXT NOT NULL,
+  text TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+"""
+    let _ = db.exec(ddl) catch { e => fail db_err("schema", e) }
+}
+
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { ZeroError } {
+    let db = bsqlite.Database.open_rw(path) catch { e => fail db_err("open $path", e) }
+    init_schema(mut db) catch {
+        e => {
+            db.close()
+            fail e
+        },
+    }
+    Store { db: move db, path: path.clone() }
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db, path: _ } = move s
+    db.close()
+}
+
+pub fn acquire_instance_lock(data_dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { ZeroError } {
+    std.sys.Fs.make_dir_all(data_dir) catch {
+        e => fail env_err("failed to create data dir ${e.path}")
+    }
+    let lock_path = std.path.join(data_dir, "daemon.lock")
+    match std.sys.Fs.try_lock_path(lock_path, .Exclusive) catch {
+        e => fail env_err("failed to lock ${e.path}"),
+    } {
+        .Some(lock) => move lock,
+        .None => fail env_err("another zero instance holds $lock_path"),
+    }
+}
+
+pub fn Store.append_event(
+    mut s: Store,
+    task_id: str,
+    kind: str,
+    data_json: str,
+    ts_ms: i64,
+) needs { std.sys.Fs } fails { ZeroError } {
+    let params = Vec.new<bsqlite.OwnedVal>()
+    params.push(bsqlite.OwnedVal.text(task_id))
+    params.push(bsqlite.OwnedVal.Int(ts_ms))
+    params.push(bsqlite.OwnedVal.text(kind))
+    params.push(bsqlite.OwnedVal.text(data_json))
+    let _ = s.db.exec_params(
+        "INSERT INTO task_events(task_id, ts_ms, kind, data_json) VALUES (?, ?, ?, ?);",
+        params.view_of(),
+    ) catch { e => fail db_err("append_event", e) }
+}
+
+pub fn Store.create_task(
+    mut s: Store,
+    id: str,
+    repo: str,
+    repo_hash: str,
+    prompt: str,
+    base_branch: str,
+    base_commit: str,
+    branch: str,
+    worktree: str,
+    max_attempts: u64,
+    ts_ms: i64,
+) needs { std.sys.Fs } fails { ZeroError } {
+    let _ = s.db.transaction_immediate() { tx =>
+        let p = Vec.new<bsqlite.OwnedVal>()
+        p.push(bsqlite.OwnedVal.text(id))
+        p.push(bsqlite.OwnedVal.text(repo))
+        p.push(bsqlite.OwnedVal.text(repo_hash))
+        p.push(bsqlite.OwnedVal.text(prompt))
+        p.push(bsqlite.OwnedVal.text(base_branch))
+        p.push(bsqlite.OwnedVal.text(base_commit))
+        p.push(bsqlite.OwnedVal.text(branch))
+        p.push(bsqlite.OwnedVal.text(worktree))
+        p.push(bsqlite.OwnedVal.text("queued"))
+        p.push(bsqlite.OwnedVal.Int(0))
+        p.push(bsqlite.OwnedVal.Int(max_attempts.to_i64()))
+        p.push(bsqlite.OwnedVal.Int(ts_ms))
+        p.push(bsqlite.OwnedVal.Int(ts_ms))
+        let _ = tx.exec_params(
+            "INSERT INTO tasks(id, repo, repo_hash, prompt, base_branch, base_commit, branch, worktree, status, attempt, max_attempts, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            p.view_of(),
+        )?
+        let ep = Vec.new<bsqlite.OwnedVal>()
+        ep.push(bsqlite.OwnedVal.text(id))
+        ep.push(bsqlite.OwnedVal.Int(ts_ms))
+        ep.push(bsqlite.OwnedVal.text("created"))
+        ep.push(bsqlite.OwnedVal.text("{\"status\":\"queued\"}"))
+        let _ = tx.exec_params(
+            "INSERT INTO task_events(task_id, ts_ms, kind, data_json) VALUES (?, ?, ?, ?);",
+            ep.view_of(),
+        )?
+        ()
+    } catch { e => fail db_err("create_task", e) }
+}
+
+pub fn Store.get_task(mut s: Store, id: str) -> Option<Task> needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(id))
+    let rs = s.db.query_params(
+        "SELECT id, repo, repo_hash, prompt, base_branch, base_commit, branch, worktree, status, attempt, max_attempts, cancel_requested, created_at_ms, updated_at_ms, finished_at_ms, error FROM tasks WHERE id = ?;",
+        p.view_of(),
+    ) catch { e => fail db_err("get_task", e) }
+    match rs.get(0) {
+        .Some(row) => .Some(row_to_task(row)),
+        .None => .None,
+    }
+}
+
+pub fn Store.list_tasks(mut s: Store) -> Vec<Task> needs { std.sys.Fs } fails { ZeroError } {
+    let rs = s.db.query(
+        "SELECT id, repo, repo_hash, prompt, base_branch, base_commit, branch, worktree, status, attempt, max_attempts, cancel_requested, created_at_ms, updated_at_ms, finished_at_ms, error FROM tasks ORDER BY created_at_ms DESC;",
+    ) catch { e => fail db_err("list_tasks", e) }
+    let out = Vec.new<Task>()
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            out.push(row_to_task(row))
+        }
+    }
+    out
+}
+
+pub fn Store.transition(
+    mut s: Store,
+    id: str,
+    to: TaskState,
+    event_kind: str,
+    data_json: str,
+    err_msg: str,
+    ts_ms: i64,
+) needs { std.sys.Fs } fails { ZeroError } {
+    let cur = match s.get_task(id)? {
+        .Some(t) => t,
+        .None => fail fail_err("task not found: $id"),
+    }
+    let .Some(from_state) = parse_state(cur.status) else {
+        fail fail_err("invalid stored state '${cur.status}' for task $id")
+    }
+    if !can_transition(from_state, to) {
+        fail fail_err("illegal state transition ${cur.status} -> ${state_name(to)} for task $id")
+    }
+    let to_str = state_name(to)
+    let terminal = is_terminal_state(to)
+    let _ = s.db.transaction_immediate() { tx =>
+        let p = Vec.new<bsqlite.OwnedVal>()
+        p.push(bsqlite.OwnedVal.text(to_str))
+        p.push(bsqlite.OwnedVal.Int(ts_ms))
+        if terminal {
+            p.push(bsqlite.OwnedVal.Int(ts_ms))
+        } else {
+            p.push(bsqlite.OwnedVal.Null)
+        }
+        p.push(bsqlite.OwnedVal.text(err_msg))
+        p.push(bsqlite.OwnedVal.text(id))
+        let _ = tx.exec_params(
+            "UPDATE tasks SET status = ?, updated_at_ms = ?, finished_at_ms = COALESCE(?, finished_at_ms), error = ? WHERE id = ?;",
+            p.view_of(),
+        )?
+        let ep = Vec.new<bsqlite.OwnedVal>()
+        ep.push(bsqlite.OwnedVal.text(id))
+        ep.push(bsqlite.OwnedVal.Int(ts_ms))
+        ep.push(bsqlite.OwnedVal.text(event_kind))
+        ep.push(bsqlite.OwnedVal.text(data_json))
+        let _ = tx.exec_params(
+            "INSERT INTO task_events(task_id, ts_ms, kind, data_json) VALUES (?, ?, ?, ?);",
+            ep.view_of(),
+        )?
+        ()
+    } catch { e => fail db_err("transition", e) }
+}
+
+pub fn Store.set_attempt(mut s: Store, id: str, attempt: u64, ts_ms: i64) needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.Int(attempt.to_i64()))
+    p.push(bsqlite.OwnedVal.Int(ts_ms))
+    p.push(bsqlite.OwnedVal.text(id))
+    let _ = s.db.exec_params("UPDATE tasks SET attempt = ?, updated_at_ms = ? WHERE id = ?;", p.view_of()) catch {
+        e => fail db_err("set_attempt", e)
+    }
+}
+
+pub fn Store.set_active_pid(mut s: Store, id: str, pid: i64, ts_ms: i64) needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.Int(pid))
+    p.push(bsqlite.OwnedVal.Int(ts_ms))
+    p.push(bsqlite.OwnedVal.text(id))
+    let _ = s.db.exec_params("UPDATE tasks SET active_pid = ?, updated_at_ms = ? WHERE id = ?;", p.view_of()) catch {
+        e => fail db_err("set_active_pid", e)
+    }
+}
+
+pub fn Store.set_merge_commit(mut s: Store, id: str, sha: str, ts_ms: i64) needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(sha))
+    p.push(bsqlite.OwnedVal.Int(ts_ms))
+    p.push(bsqlite.OwnedVal.text(id))
+    let _ = s.db.exec_params("UPDATE tasks SET merge_commit = ?, updated_at_ms = ? WHERE id = ?;", p.view_of()) catch {
+        e => fail db_err("set_merge_commit", e)
+    }
+}
+
+pub fn Store.set_worktree(mut s: Store, id: str, branch: str, worktree: str, ts_ms: i64) needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(branch))
+    p.push(bsqlite.OwnedVal.text(worktree))
+    p.push(bsqlite.OwnedVal.Int(ts_ms))
+    p.push(bsqlite.OwnedVal.text(id))
+    let _ = s.db.exec_params("UPDATE tasks SET branch = ?, worktree = ?, updated_at_ms = ? WHERE id = ?;", p.view_of()) catch {
+        e => fail db_err("set_worktree", e)
+    }
+}
+
+pub fn Store.request_cancel(mut s: Store, id: str, ts_ms: i64) needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.Int(ts_ms))
+    p.push(bsqlite.OwnedVal.text(id))
+    let _ = s.db.exec_params("UPDATE tasks SET cancel_requested = 1, updated_at_ms = ? WHERE id = ?;", p.view_of()) catch {
+        e => fail db_err("request_cancel", e)
+    }
+    s.append_event(id, "cancel_requested", "{}", ts_ms)?
+}
+
+pub fn Store.is_cancel_requested(mut s: Store, id: str) -> bool needs { std.sys.Fs } fails { ZeroError } {
+    match s.get_task(id)? {
+        .Some(t) => t.cancel_requested,
+        .None => false,
+    }
+}
+
+pub fn Store.has_active_for_repo(mut s: Store, repo_hash: str, exclude_id: str) -> bool needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(repo_hash))
+    p.push(bsqlite.OwnedVal.text(exclude_id))
+    let rs = s.db.query_params(
+        "SELECT id FROM tasks WHERE repo_hash = ? AND id != ? AND status IN ('running', 'verifying') LIMIT 1;",
+        p.view_of(),
+    ) catch { e => fail db_err("has_active_for_repo", e) }
+    rs.len() > 0
+}
+
+/// Find tasks left in running/verifying from an earlier crash, return their (id, active_pid) pairs after moving them to queued.
+pub fn Store.recover_interrupted(mut s: Store, ts_ms: i64) -> Vec<str> needs { std.sys.Fs } fails { ZeroError } {
+    let rs = s.db.query(
+        "SELECT id, active_pid, status FROM tasks WHERE status IN ('running', 'verifying');",
+    ) catch { e => fail db_err("recover_select", e) }
+    let recovered = Vec.new<str>()
+    for i in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        let tid = val_str(row, 0).clone()
+        let pid = val_i64(row, 1)
+        let prev = val_str(row, 2).clone()
+        let data = "{\"from\":${json_escape(prev)},\"active_pid\":$pid}"
+        let _ = s.db.transaction_immediate() { tx =>
+            let up = Vec.new<bsqlite.OwnedVal>()
+            up.push(bsqlite.OwnedVal.Int(ts_ms))
+            up.push(bsqlite.OwnedVal.text(tid))
+            let _ = tx.exec_params(
+                "UPDATE tasks SET status = 'queued', active_pid = 0, updated_at_ms = ? WHERE id = ?;",
+                up.view_of(),
+            )?
+            let ep = Vec.new<bsqlite.OwnedVal>()
+            ep.push(bsqlite.OwnedVal.text(tid))
+            ep.push(bsqlite.OwnedVal.Int(ts_ms))
+            ep.push(bsqlite.OwnedVal.text("interrupted"))
+            ep.push(bsqlite.OwnedVal.text(data))
+            let _ = tx.exec_params(
+                "INSERT INTO task_events(task_id, ts_ms, kind, data_json) VALUES (?, ?, ?, ?);",
+                ep.view_of(),
+            )?
+            ()
+        } catch { e => fail db_err("recover_update", e) }
+        recovered.push("$tid:$pid")
+    }
+    recovered
+}
+
+pub fn Store.record_worker_run(
+    mut s: Store,
+    task_id: str,
+    attempt: u64,
+    provider: str,
+    model: str,
+    session_id: str,
+    exit_code: i64,
+    duration_ms: i64,
+    rate_limited: bool,
+    output_path: str,
+    ts_ms: i64,
+) needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(task_id))
+    p.push(bsqlite.OwnedVal.Int(attempt.to_i64()))
+    p.push(bsqlite.OwnedVal.text(provider))
+    p.push(bsqlite.OwnedVal.text(model))
+    p.push(bsqlite.OwnedVal.text(session_id))
+    p.push(bsqlite.OwnedVal.Int(exit_code))
+    p.push(bsqlite.OwnedVal.Int(duration_ms))
+    p.push(bsqlite.OwnedVal.Int(if rate_limited { 1 } else { 0 }))
+    p.push(bsqlite.OwnedVal.text(output_path))
+    p.push(bsqlite.OwnedVal.Int(ts_ms))
+    let _ = s.db.exec_params(
+        "INSERT INTO worker_runs(task_id, attempt, provider, model, session_id, exit_code, duration_ms, rate_limited, output_path, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+        p.view_of(),
+    ) catch { e => fail db_err("record_worker_run", e) }
+}
+
+pub fn Store.get_worker_runs(mut s: Store, task_id: str) -> Vec<WorkerRun> needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(task_id))
+    let rs = s.db.query_params(
+        "SELECT id, task_id, attempt, provider, model, session_id, exit_code, duration_ms, rate_limited, output_path, created_at_ms FROM worker_runs WHERE task_id = ? ORDER BY id ASC;",
+        p.view_of(),
+    ) catch { e => fail db_err("get_worker_runs", e) }
+    let out = Vec.new<WorkerRun>()
+    for i in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        out.push(WorkerRun {
+            id: val_i64(row, 0),
+            task_id: val_str(row, 1).clone(),
+            attempt: val_i64(row, 2).to_u64(),
+            provider: val_str(row, 3).clone(),
+            model: val_str(row, 4).clone(),
+            session_id: val_str(row, 5).clone(),
+            exit_code: val_i64(row, 6),
+            duration_ms: val_i64(row, 7),
+            rate_limited: val_i64(row, 8) != 0,
+            output_path: val_str(row, 9).clone(),
+            created_at_ms: val_i64(row, 10),
+        })
+    }
+    out
+}
+
+pub fn Store.get_events(mut s: Store, task_id: str) -> Vec<TaskEvent> needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(task_id))
+    let rs = s.db.query_params(
+        "SELECT id, task_id, ts_ms, kind, data_json FROM task_events WHERE task_id = ? ORDER BY id ASC;",
+        p.view_of(),
+    ) catch { e => fail db_err("get_events", e) }
+    let out = Vec.new<TaskEvent>()
+    for i in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        out.push(TaskEvent {
+            id: val_i64(row, 0),
+            task_id: val_str(row, 1).clone(),
+            ts_ms: val_i64(row, 2),
+            kind: val_str(row, 3).clone(),
+            data_json: val_str(row, 4).clone(),
+        })
+    }
+    out
+}
+
+pub fn Store.get_provider_state(mut s: Store, provider: str) -> ProviderState needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(provider))
+    let rs = s.db.query_params(
+        "SELECT provider, blocked_until_ms, strike_count, last_error, updated_at_ms FROM provider_state WHERE provider = ?;",
+        p.view_of(),
+    ) catch { e => fail db_err("get_provider_state", e) }
+    match rs.get(0) {
+        .Some(row) => ProviderState {
+            provider: val_str(row, 0).clone(),
+            blocked_until_ms: val_i64(row, 1),
+            strike_count: val_i64(row, 2).to_u64(),
+            last_error: val_str(row, 3).clone(),
+            updated_at_ms: val_i64(row, 4),
+        },
+        .None => ProviderState {
+            provider: provider.clone(),
+            blocked_until_ms: 0,
+            strike_count: 0,
+            last_error: "",
+            updated_at_ms: 0,
+        },
+    }
+}
+
+pub fn Store.save_provider_state(mut s: Store, ps: ProviderState) needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(ps.provider))
+    p.push(bsqlite.OwnedVal.Int(ps.blocked_until_ms))
+    p.push(bsqlite.OwnedVal.Int(ps.strike_count.to_i64()))
+    p.push(bsqlite.OwnedVal.text(ps.last_error))
+    p.push(bsqlite.OwnedVal.Int(ps.updated_at_ms))
+    let _ = s.db.exec_params(
+        "INSERT INTO provider_state(provider, blocked_until_ms, strike_count, last_error, updated_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT(provider) DO UPDATE SET blocked_until_ms = excluded.blocked_until_ms, strike_count = excluded.strike_count, last_error = excluded.last_error, updated_at_ms = excluded.updated_at_ms;",
+        p.view_of(),
+    ) catch { e => fail db_err("save_provider_state", e) }
+}
+
+pub fn Store.record_provider_success(mut s: Store, provider: str, ts_ms: i64) needs { std.sys.Fs } fails { ZeroError } {
+    s.save_provider_state(ProviderState {
+        provider: provider.clone(),
+        blocked_until_ms: 0,
+        strike_count: 0,
+        last_error: "",
+        updated_at_ms: ts_ms,
+    })?
+}
+
+pub fn Store.record_provider_failure(
+    mut s: Store,
+    provider: str,
+    kind: OutcomeKind,
+    retry_after_ms: Option<i64>,
+    err_msg: str,
+    ts_ms: i64,
+) -> ProviderState needs { std.sys.Fs } fails { ZeroError } {
+    let prev = s.get_provider_state(provider)?
+    let strikes = prev.strike_count + 1
+    let blocked_until = match kind {
+        .RateLimited | .Quota => ts_ms + backoff_ms(strikes, retry_after_ms),
+        .Auth => ts_ms + AUTH_BLOCK_MS,
+        .Timeout | .Crash => if strikes >= 2 { ts_ms + CRASH_BLOCK_MS } else { 0 },
+        .Ok => 0,
+    }
+    let next = ProviderState {
+        provider: provider.clone(),
+        blocked_until_ms: blocked_until,
+        strike_count: strikes,
+        last_error: head_bytes_utf8(err_msg, 500),
+        updated_at_ms: ts_ms,
+    }
+    s.save_provider_state(next)?
+    next
+}
+
+/// Insert a lesson if its normalized hash is new; returns true if inserted.
+pub fn Store.insert_lesson_if_new(
+    mut s: Store,
+    repo: str,
+    text: str,
+    ts_ms: i64,
+) -> bool needs { std.sys.Fs } fails { ZeroError } {
+    let h = hash_text("$repo\n${normalize_lesson(text)}")
+    let check_p = Vec.new<bsqlite.OwnedVal>()
+    check_p.push(bsqlite.OwnedVal.text(h))
+    let existing = s.db.query_params("SELECT hash FROM lessons WHERE hash = ? LIMIT 1;", check_p.view_of()) catch {
+        e => fail db_err("check_lesson", e)
+    }
+    if existing.len() > 0 {
+        return false
+    }
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(h))
+    p.push(bsqlite.OwnedVal.text(repo))
+    p.push(bsqlite.OwnedVal.text(text))
+    p.push(bsqlite.OwnedVal.Int(ts_ms))
+    let _ = s.db.exec_params(
+        "INSERT INTO lessons(hash, repo, text, created_at_ms) VALUES (?, ?, ?, ?);",
+        p.view_of(),
+    ) catch { e => fail db_err("insert_lesson", e) }
+    true
+}

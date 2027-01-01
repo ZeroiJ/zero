@@ -1,0 +1,269 @@
+namespace zero_core
+
+pub const FACTORY_TEMPLATE: str = """
+version: 1
+verify:
+  - name: build
+    run: "make build"
+    timeout_sec: 300
+  - name: test
+    run: "make test"
+    timeout_sec: 300
+retry:
+  max_attempts: 2
+workers: [opencode, agy]
+"""
+
+pub fn home_dir() -> str needs { std.sys.Env } fails { ZeroError } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) if !h.is_empty() => h,
+        _ => fail env_err("HOME environment variable is not set"),
+    }
+}
+
+pub fn default_data_dir() -> str needs { std.sys.Env } fails { ZeroError } {
+    match std.sys.Env.var("ZERO_DATA_DIR") {
+        .Some(d) if !d.is_empty() => d,
+        _ => {
+            let h = home_dir()?
+            std.path.join(h, ".local/share/zero")
+        },
+    }
+}
+
+pub fn config_path() -> str needs { std.sys.Env } fails { ZeroError } {
+    match std.sys.Env.var("ZERO_CONFIG") {
+        .Some(p) if !p.is_empty() => p,
+        _ => {
+            let h = home_dir()?
+            std.path.join(h, ".config/zero/config.yaml")
+        },
+    }
+}
+
+pub fn parse_factory_yaml(content: str) -> FactoryConfig fails { ZeroError } {
+    let doc = yaml.Doc.parse(std.bytes.of_str(content).view_of()) catch {
+        e => fail env_err("invalid .zero/factory.yaml: $e\n\nExpected template:\n$FACTORY_TEMPLATE")
+    }
+    let .Some(root) = doc.root_id() else {
+        fail env_err("empty .zero/factory.yaml\n\nExpected template:\n$FACTORY_TEMPLATE")
+    }
+    if doc.kind(root) != .Map {
+        fail env_err(".zero/factory.yaml root must be a YAML mapping\n\nExpected template:\n$FACTORY_TEMPLATE")
+    }
+    let version = match doc.get(root, "version") {
+        .Some(vnode) => match doc.as_u64(vnode) {
+            .Some(v) => v,
+            .None => fail env_err(".zero/factory.yaml 'version' must be integer 1"),
+        },
+        .None => fail env_err(".zero/factory.yaml missing 'version: 1'"),
+    }
+    if version != 1 {
+        fail env_err(".zero/factory.yaml unsupported version $version (expected 1)")
+    }
+    let .Some(verify_node) = doc.get(root, "verify") else {
+        fail env_err(".zero/factory.yaml missing required 'verify' list\n\nExpected template:\n$FACTORY_TEMPLATE")
+    }
+    if doc.kind(verify_node) != .Seq {
+        fail env_err(".zero/factory.yaml 'verify' must be a list of {name, run, timeout_sec?}")
+    }
+    let verify = Vec.new<VerifyCmd>()
+    let cur_opt = doc.first_child(verify_node)
+    loop (cur: Option<yaml.NodeId> = cur_opt, idx: u64 = 0) {
+        let .Some(item) = cur else { break }
+        if doc.kind(item) != .Map {
+            fail env_err(".zero/factory.yaml verify[$idx] must be a mapping")
+        }
+        let name = match doc.get(item, "name") {
+            .Some(n) => match doc.as_str(n) {
+                .Some(s) if !s.trim().is_empty() => s.trim().clone(),
+                _ => fail env_err(".zero/factory.yaml verify[$idx].name must be a non-empty string"),
+            },
+            .None => fail env_err(".zero/factory.yaml verify[$idx] missing 'name'"),
+        }
+        let run = match doc.get(item, "run") {
+            .Some(n) => match doc.as_str(n) {
+                .Some(s) if !s.trim().is_empty() => s.clone(),
+                _ => fail env_err(".zero/factory.yaml verify[$idx].run must be a non-empty string"),
+            },
+            .None => fail env_err(".zero/factory.yaml verify[$idx] missing 'run'"),
+        }
+        let timeout_sec = match doc.get(item, "timeout_sec") {
+            .Some(n) => match doc.as_u64(n) {
+                .Some(t) if t > 0 => t,
+                _ => fail env_err(".zero/factory.yaml verify[$idx].timeout_sec must be > 0"),
+            },
+            .None => DEFAULT_VERIFY_TIMEOUT_SEC,
+        }
+        verify.push(VerifyCmd { name: name, run: run, timeout_sec: timeout_sec })
+        continue(doc.next_child(verify_node, item), idx + 1)
+    }
+    if verify.is_empty() {
+        fail env_err(".zero/factory.yaml 'verify' must contain at least one command\n\nExpected template:\n$FACTORY_TEMPLATE")
+    }
+    let max_attempts = match doc.get(root, "retry") {
+        .Some(retry_node) => {
+            if doc.kind(retry_node) != .Map {
+                fail env_err(".zero/factory.yaml 'retry' must be a mapping")
+            }
+            match doc.get(retry_node, "max_attempts") {
+                .Some(n) => match doc.as_u64(n) {
+                    .Some(m) if m > 0 => m,
+                    _ => fail env_err(".zero/factory.yaml retry.max_attempts must be >= 1"),
+                },
+                .None => DEFAULT_MAX_ATTEMPTS,
+            }
+        },
+        .None => DEFAULT_MAX_ATTEMPTS,
+    }
+    let workers = match doc.get(root, "workers") {
+        .Some(wnode) => {
+            if doc.kind(wnode) != .Seq {
+                fail env_err(".zero/factory.yaml 'workers' must be a list of provider names")
+            }
+            let ws = Vec.new<str>()
+            loop (wc: Option<yaml.NodeId> = doc.first_child(wnode)) {
+                let .Some(witem) = wc else { break }
+                match doc.as_str(witem) {
+                    .Some(s) if !s.trim().is_empty() => ws.push(s.trim().clone()),
+                    _ => fail env_err(".zero/factory.yaml 'workers' entries must be non-empty strings"),
+                }
+                continue(doc.next_child(wnode, witem))
+            }
+            if ws.is_empty() {
+                fail env_err(".zero/factory.yaml 'workers' list cannot be empty")
+            }
+            ws
+        },
+        .None => default_workers(),
+    }
+    FactoryConfig {
+        version: version,
+        verify: verify,
+        max_attempts: max_attempts,
+        workers: workers,
+    }
+}
+
+pub fn load_factory_config(repo_realpath: str) -> FactoryConfig needs { std.sys.Fs } fails { ZeroError } {
+    let path = std.path.join(repo_realpath, ".zero/factory.yaml")
+    let exists = std.sys.Fs.exists(path) catch {
+        e => fail env_err("failed to stat $path: ${e.path}")
+    }
+    if !exists {
+        fail env_err("missing $path\n\nCreate it with:\n$FACTORY_TEMPLATE")
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, .. } => fail env_err("failed to read $p"),
+        Malformed { .. } => fail env_err("$path is not valid UTF-8"),
+    }
+    parse_factory_yaml(text)?
+}
+
+pub fn parse_zero_config(content: str, fallback_data_dir: str) -> ZeroConfig fails { ZeroError } {
+    let doc = yaml.Doc.parse(std.bytes.of_str(content).view_of()) catch {
+        e => fail env_err("invalid ~/.config/zero/config.yaml: $e")
+    }
+    let .Some(root) = doc.root_id() else {
+        return ZeroConfig {
+            data_dir: fallback_data_dir.clone(),
+            default_workers: default_workers(),
+            worker_timeout_sec: DEFAULT_WORKER_TIMEOUT_SEC,
+            task_timeout_sec: DEFAULT_TASK_TIMEOUT_SEC,
+            opencode_model: "",
+            agy_model: "",
+        }
+    }
+    if doc.kind(root) != .Map {
+        fail env_err("config.yaml root must be a YAML mapping")
+    }
+    let data_dir = match doc.get(root, "data_dir") {
+        .Some(n) => doc.as_str(n) ?? fallback_data_dir.clone(),
+        .None => fallback_data_dir.clone(),
+    }
+    let workers = match doc.get(root, "workers") {
+        .Some(wnode) if doc.kind(wnode) == .Seq => {
+            let ws = Vec.new<str>()
+            loop (wc: Option<yaml.NodeId> = doc.first_child(wnode)) {
+                let .Some(witem) = wc else { break }
+                if doc.as_str(witem) is .Some(s) && !s.trim().is_empty() {
+                    ws.push(s.trim().clone())
+                }
+                continue(doc.next_child(wnode, witem))
+            }
+            if ws.is_empty() { default_workers() } else { ws }
+        },
+        _ => default_workers(),
+    }
+    let worker_timeout_sec = match doc.get(root, "worker_timeout_sec") {
+        .Some(n) => match doc.as_u64(n) {
+            .Some(t) if t > 0 => t,
+            _ => fail env_err("config.yaml worker_timeout_sec must be > 0"),
+        },
+        .None => DEFAULT_WORKER_TIMEOUT_SEC,
+    }
+    let task_timeout_sec = match doc.get(root, "task_timeout_sec") {
+        .Some(n) => match doc.as_u64(n) {
+            .Some(t) if t > 0 => t,
+            _ => fail env_err("config.yaml task_timeout_sec must be > 0"),
+        },
+        .None => DEFAULT_TASK_TIMEOUT_SEC,
+    }
+    let opencode_model = match doc.get(root, "models") {
+        .Some(m) if doc.kind(m) == .Map => match doc.get(m, "opencode") {
+            .Some(v) => doc.as_str(v) ?? "",
+            .None => "",
+        },
+        _ => "",
+    }
+    let agy_model = match doc.get(root, "models") {
+        .Some(m) if doc.kind(m) == .Map => match doc.get(m, "agy") {
+            .Some(v) => doc.as_str(v) ?? "",
+            .None => "",
+        },
+        _ => "",
+    }
+    ZeroConfig {
+        data_dir: data_dir.clone(),
+        default_workers: workers,
+        worker_timeout_sec: worker_timeout_sec,
+        task_timeout_sec: task_timeout_sec,
+        opencode_model: opencode_model.clone(),
+        agy_model: agy_model.clone(),
+    }
+}
+
+pub fn load_zero_config() -> ZeroConfig needs { std.sys.Env, std.sys.Fs } fails { ZeroError } {
+    let fallback = default_data_dir()?
+    let path = config_path()?
+    let exists = std.sys.Fs.exists(path) catch {
+        e => fail env_err("failed to check $path: ${e.path}")
+    }
+    if !exists {
+        return ZeroConfig {
+            data_dir: fallback,
+            default_workers: default_workers(),
+            worker_timeout_sec: DEFAULT_WORKER_TIMEOUT_SEC,
+            task_timeout_sec: DEFAULT_TASK_TIMEOUT_SEC,
+            opencode_model: "",
+            agy_model: "",
+        }
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, .. } => fail env_err("failed to read $p"),
+        Malformed { .. } => fail env_err("$path is not valid UTF-8"),
+    }
+    let cfg = parse_zero_config(text, fallback)?
+    // Env override always wins for isolated tests.
+    match std.sys.Env.var("ZERO_DATA_DIR") {
+        .Some(d) if !d.is_empty() => ZeroConfig {
+            data_dir: d,
+            default_workers: cfg.default_workers,
+            worker_timeout_sec: cfg.worker_timeout_sec,
+            task_timeout_sec: cfg.task_timeout_sec,
+            opencode_model: cfg.opencode_model,
+            agy_model: cfg.agy_model,
+        },
+        _ => cfg,
+    }
+}
