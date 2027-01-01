@@ -31,24 +31,27 @@ Key invariants worth remembering:
 
 ## Repo map
 
-| File | Responsibility |
+| Path | Responsibility |
 |---|---|
-| `main.blood` | CLI dispatcher (`run`, `status`, `list`, `diff`, `logs`, `approve`, `reject`, `cancel`) and exit codes |
-| `types.blood` | State machine transitions, backoff math, ANSI stripping, feedback tail, memory cap, retro/lesson normalization |
-| `config.blood` | `.zero/factory.yaml` + optional `~/.config/zero/config.yaml`, env overrides |
-| `db.blood` | `bsqlite` store: schema, write-ahead events, recovery, backoff state, lesson dedupe, lock |
-| `proc.blood` | Subprocess spawning with timeout, output capture, process handling |
-| `git.blood` | Base repo inspection, worktree/branch create/remove, diff, merge |
-| `etch.blood` | `etch search` pre-flight and `etch save` post-flight wrappers |
-| `adapters.blood` | `opencode` / `agy` invocations, JSON parsing, `bwrap` profile, Blood Browser mount |
-| `pipeline.blood` | The task loop: prompt composition, worker attempts, fallback, gate, feedback retry, retro/lesson, review lifecycle |
-| `zero_tests.blood` | Unit + integration tests (temp dirs, fake worker/Etch binaries) |
-| `zero_ade_specification.md` | Base spec: mission, pillars, constraints |
-| `zero_ade_solutions.md` | v0 contracts + §13 spike findings; wins if it conflicts with spec |
+| `src/main.blood` | CLI dispatcher (`run`, `status`, `list`, `diff`, `logs`, `approve`, `reject`, `cancel`) and exit codes |
+| `src/types.blood` | State machine transitions, backoff math, ANSI stripping, feedback tail, memory cap, retro/lesson normalization |
+| `src/config.blood` | `.zero/factory.yaml` + optional `~/.config/zero/config.yaml`, env overrides |
+| `src/db.blood` | `bsqlite` store: schema, write-ahead events, recovery, backoff state, lesson dedupe, lock |
+| `src/proc.blood` | Subprocess spawning with timeout, output capture, process handling |
+| `src/git.blood` | Base repo inspection, worktree/branch create/remove, diff, merge |
+| `src/etch.blood` | `etch search` pre-flight and `etch save` post-flight wrappers |
+| `src/adapters.blood` | `opencode` / `agy` invocations, JSON parsing, `bwrap` profile, Blood Browser mount |
+| `src/pipeline.blood` | The task loop: prompt composition, worker attempts, fallback, gate, feedback retry, retro/lesson, review lifecycle |
+| `tests/zero_tests.blood` | Unit + integration tests (temp dirs, fake worker/Etch binaries) |
+| `docs/zero_ade_specification.md` | Base spec: mission, pillars, constraints |
+| `docs/zero_ade_solutions.md` | v0 contracts + §13 spike findings; wins if it conflicts with spec |
 | `README.md` | Overview, quickstart, config, CLI, limits |
 | `CONTRIBUTING.md` | Coding rules, test gate, change checklist |
+| `assets/brand/` | Official logo files and brand rules |
+| `ui/analytics/` | Design-only analytics dashboard prototype (sample data, not wired) |
+| `package.blood` / `package.lock` | Blood package manifest and locked dependencies |
 
-Total v0 code is about 3.4k lines of Blood. Read in this order: `types.blood` → `config.blood` → `db.blood` → `git.blood` → `etch.blood` → `adapters.blood` → `pipeline.blood` → `main.blood`.
+Total v0 code is about 3.4k lines of Blood. Read in this order: `src/types.blood` → `src/config.blood` → `src/db.blood` → `src/git.blood` → `src/etch.blood` → `src/adapters.blood` → `src/pipeline.blood` → `src/main.blood`.
 
 ## First-day setup
 
@@ -108,12 +111,12 @@ Total v0 code is about 3.4k lines of Blood. Read in this order: `types.blood` �
    zero approve <task-id>   # or: zero reject <task-id> --cleanup
    ```
 
-   For a no-quota sandbox check, use the test suite's fake binaries and `ZERO_FAKE_WORKER_BIN` / `ZERO_OPENCODE_BIN` / `ZERO_AGY_BIN` overrides (see `zero_tests.blood`). Local state defaults to `~/.local/share/zero`; use `ZERO_DATA_DIR=/tmp/zero-state` for experiments.
+   For a no-quota sandbox check, use the test suite's fake binaries and `ZERO_FAKE_WORKER_BIN` / `ZERO_OPENCODE_BIN` / `ZERO_AGY_BIN` overrides (see `tests/zero_tests.blood`). Local state defaults to `~/.local/share/zero`; use `ZERO_DATA_DIR=/tmp/zero-state` for experiments.
 
 ## Where to start
 
-- Read the §13 spike results in `zero_ade_solutions.md` — they explain *why* the adapters and bwrap mounts look the way they do.
-- Run the tests and read one end-to-end test in `zero_tests.blood`; it's the fastest way to see the pipeline contracts.
+- Read the §13 spike results in `docs/zero_ade_solutions.md` — they explain *why* the adapters and bwrap mounts look the way they do.
+- Run the tests and read one end-to-end test in `tests/zero_tests.blood`; it's the fastest way to see the pipeline contracts.
 - Good first tasks:
   - run a **live** `opencode` smoke test in a scratch repo and report/fix any adapter mismatch (currently untested against live quota)
   - add an end-to-end CLI test harness for the checks the builder ran manually around fake-worker failures and locks
@@ -126,9 +129,9 @@ Total v0 code is about 3.4k lines of Blood. Read in this order: `types.blood` �
 - All orchestration code is Blood `0.0.30`; prefer official packages and `blood pkg search` / `blood map` before hand-rolling.
 - Fail loudly: no swallowed exit codes, git/verify/Etch errors. Use the documented exit codes.
 - Keep commits small; run `blood check`, `blood lint`, `blood test`, `blood build` before pushing.
-- Update the docs when behavior changes; if a design decision changes, record it in `zero_ade_solutions.md` (and keep `zero_ade_specification.md` in sync).
+- Update the docs when behavior changes; if a design decision changes, record it in `docs/zero_ade_solutions.md` (and keep `docs/zero_ade_specification.md` in sync).
 - No cloud telemetry, no paid-only dependencies, no Chromium, no editing managed repos' `AGENTS.md`/`SKILL.md`.
-- See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full checklist and [`README.md`](README.md) for configuration and artifacts.
+- See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for the full checklist and [`README.md`](../README.md) for configuration and artifacts.
 
 ## Troubleshooting
 

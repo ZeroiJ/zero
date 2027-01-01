@@ -2,5 +2,6 @@ Package {
     name: "zero_core"
     version: "0.1.0"
     entry: "zero_core.main"
+    src: "."
     deps: [Dep { name: "yaml", source: .Blood }, Dep { name: "ansi", source: .Blood }, Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }]
 }

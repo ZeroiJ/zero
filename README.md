@@ -37,7 +37,7 @@ If all providers are rate-limited/unavailable the task becomes `blocked`; infra 
 | SQLite state, write-ahead events, crash recovery, single-instance lock | |
 | Approve/reject/cleanup CLI, artifacts, bwrap sandbox, Blood Browser CLI | |
 
-Design contracts live in [`zero_ade_solutions.md`](zero_ade_solutions.md) (v0 companion; wins on conflict) and [`zero_ade_specification.md`](zero_ade_specification.md) (base spec).
+Design contracts live in [`docs/zero_ade_solutions.md`](docs/zero_ade_solutions.md) (v0 companion; wins on conflict) and [`docs/zero_ade_specification.md`](docs/zero_ade_specification.md) (base spec).
 
 ## Prerequisites
 
@@ -135,15 +135,28 @@ Environment overrides (development/tests): `ZERO_CONFIG`, `ZERO_DATA_DIR`, `ZERO
 - **Blood Browser:** the CLI is mounted read-only into the worker sandbox. Browser evidence config and a managed CDP service are v0.1.
 - **Single instance & per-repo locking:** one active task per repo in v0; a second daemon instance exits `3`.
 
-See [`zero_ade_solutions.md`](zero_ade_solutions.md) for the full state machine, retry loop, adapter contracts, and §13 spike findings.
+See [`docs/zero_ade_solutions.md`](docs/zero_ade_solutions.md) for the full state machine, retry loop, adapter contracts, and §13 spike findings.
 
 ## Documentation
 
-- [ONBOARDING.md](ONBOARDING.md) — start here: mental model, repo map, setup, first tasks
+- [docs/ONBOARDING.md](docs/ONBOARDING.md) — start here: mental model, repo map, setup, first tasks
 - [CONTRIBUTING.md](CONTRIBUTING.md) — workflow, coding rules, tests, PR checklist
-- [zero_ade_specification.md](zero_ade_specification.md) — mission, constraints, pillars, rules
-- [zero_ade_solutions.md](zero_ade_solutions.md) — v0 contracts and spike results
+- [docs/zero_ade_specification.md](docs/zero_ade_specification.md) — mission, constraints, pillars, rules
+- [docs/zero_ade_solutions.md](docs/zero_ade_solutions.md) — v0 contracts and spike results
 - [assets/brand/README.md](assets/brand/README.md) — official mark, palette, usage rules
+- [ui/analytics/README.md](ui/analytics/README.md) — design-only analytics dashboard prototype (sample data, not wired)
+
+## Repository layout
+
+```text
+src/                 Blood package source (CLI, config, store, adapters, pipeline)
+tests/               Unit + integration tests (`blood test`)
+docs/                Spec, v0 contracts, onboarding
+assets/brand/        Official logo files and brand usage rules
+ui/analytics/        Design-only analytics dashboard prototype (sample data, not wired)
+package.blood        Blood package manifest (entry point, deps, src root)
+package.lock         Locked official dependency versions
+```
 
 ## Ops Reference (v0.1 Daemon Preparation)
 

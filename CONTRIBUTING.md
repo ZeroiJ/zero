@@ -4,9 +4,9 @@ Thanks for helping build Zero. This project is small, opinionated, and deliberat
 
 ## Read this first
 
-1. [`zero_ade_specification.md`](zero_ade_specification.md) — mission, constraints, pillars, rules for agents.
-2. [`zero_ade_solutions.md`](zero_ade_solutions.md) — agreed v0 contracts, state machine, adapter/sandbox rules, §13 spike results. **Where the two conflict, `zero_ade_solutions.md` wins.**
-3. [`ONBOARDING.md`](ONBOARDING.md) — mental model, repo map, first-day setup.
+1. [`docs/zero_ade_specification.md`](docs/zero_ade_specification.md) — mission, constraints, pillars, rules for agents.
+2. [`docs/zero_ade_solutions.md`](docs/zero_ade_solutions.md) — agreed v0 contracts, state machine, adapter/sandbox rules, §13 spike results. **Where the two conflict, `docs/zero_ade_solutions.md` wins.**
+3. [`docs/ONBOARDING.md`](docs/ONBOARDING.md) — mental model, repo map, first-day setup.
 4. For Blood work: the pinned toolchain skill at `~/.blood/toolchains/v0.0.30/share/skill/SKILL.md` (plus `blood guide`, `blood guide std`, `blood guide list`).
 
 ## Development setup
@@ -27,7 +27,7 @@ blood test --show-output
 blood build -o ./zero_core
 ```
 
-The package name is `zero_core` (Blood package names cannot contain `-`). Official dependencies (`yaml`, `ansi`, `bsqlite`) are locked in `package.lock`; check `blood pkg search` and `blood map --sig 'std.*<kw>*'` before writing helpers or adding dependencies.
+Source files live under `src/` and tests under `tests/`; `package.blood` sets `src: "."` so Blood discovers both. The package name is `zero_core` (Blood package names cannot contain `-`). Official dependencies (`yaml`, `ansi`, `bsqlite`) are locked in `package.lock`; check `blood pkg search` and `blood map --sig 'std.*<kw>*'` before writing helpers or adding dependencies.
 
 ## How to contribute
 
@@ -36,7 +36,7 @@ The package name is `zero_core` (Blood package names cannot contain `-`). Offici
 - **Work on a branch or fork for larger changes** and open a PR, or push small commits to `main` if you are a maintainer following the gate below.
 - **Do not commit** the built `./zero_core` binary (ignored), local state (`~/.local/share/zero`), secrets, or real logs containing credentials.
 - **Never auto-edit a managed repo's `AGENTS.md` or `SKILL.md`**; lessons belong in Zero's per-repo state directory.
-- **Don't silently expand scope.** If a task requires changing a contract, update `zero_ade_solutions.md` first (and `zero_ade_specification.md` too if the decision changes what the spec says), then code.
+- **Don't silently expand scope.** If a task requires changing a contract, update `docs/zero_ade_solutions.md` first (and `docs/zero_ade_specification.md` too if the decision changes what the spec says), then code.
 
 ## Coding rules
 
@@ -49,7 +49,7 @@ The package name is `zero_core` (Blood package names cannot contain `-`). Offici
 - **No cloud telemetry, paid-only dependencies, or enterprise auth.**
 - **Local-only services:** anything listening (when the daemon arrives) binds loopback only until explicitly designed otherwise.
 - **Lint:** keep `blood lint` at zero warnings. `advice` hints are not blocking but avoid adding new ones casually.
-- **Tests:** new non-trivial logic needs a test or assert-based self-check. Pure logic in unit tests; pipeline behavior in temp-dir/fake-provider integration tests. Follow the existing patterns in `zero_tests.blood`.
+- **Tests:** new non-trivial logic needs a test or assert-based self-check. Pure logic in unit tests; pipeline behavior in temp-dir/fake-provider integration tests. Follow the existing patterns in `tests/zero_tests.blood`.
 
 ## Change checklist
 
@@ -73,4 +73,4 @@ Include:
 - Relevant event/artifact names from `~/.local/share/zero/tasks/<id>/` (redact tokens/prompts if sensitive)
 - For sandbox issues: `bwrap --version`, relevant `ZERO_*` env overrides, and whether `ZERO_UNSANDBOXED=1` reproduces it
 
-For design changes, open a discussion/issue (or ask the maintainer) before coding; decisions get recorded in `zero_ade_solutions.md`. Old project decisions may also be in Etch memory on the maintainer's machine.
+For design changes, open a discussion/issue (or ask the maintainer) before coding; decisions get recorded in `docs/zero_ade_solutions.md`. Old project decisions may also be in Etch memory on the maintainer's machine.
