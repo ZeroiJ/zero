@@ -1,6 +1,12 @@
 namespace zero_core
 
 test "state machine transitions" {
+    assert can_transition(.Queued, .Planning)
+    assert can_transition(.Planning, .Running)
+    assert can_transition(.Planning, .Blocked)
+    assert can_transition(.Planning, .Queued)
+    assert can_transition(.Planning, .Cancelled)
+    assert !can_transition(.Planning, .Approved)
     assert can_transition(.Queued, .Running)
     assert can_transition(.Queued, .Cancelled)
     assert !can_transition(.Queued, .Approved)
@@ -121,10 +127,16 @@ test "opencode and agy result parsing" {
     assert ag.session_id == "conv_1"
     assert ag.outcome == .Auth
 
+    let oc_text = "{\"type\":\"text\",\"timestamp\":1,\"sessionID\":\"ses_t\",\"part\":{\"type\":\"text\",\"text\":\"hello plan\"}}"
+    let oct = parse_opencode_result(oc_text, "", 0, false)
+    assert oct.session_id == "ses_t"
+    assert oct.text == "hello plan"
+
     let agy_ok = "{\"conversation_id\":\"conv_2\",\"status\":\"OK\",\"response\":\"done\",\"error\":\"\"}"
     let ag2 = parse_agy_result(agy_ok, "", 0, false)
     assert ag2.session_id == "conv_2"
     assert ag2.outcome == .Ok
+    assert ag2.text == "done"
 }
 
 test "retro formatting and lesson normalization" {
@@ -359,5 +371,65 @@ python3 -c 'import sqlite3,sys; con=sqlite3.connect(sys.argv[1]); con.execute("U
             }
         }
         assert saw_spawned
+    }
+}
+
+test "planner JSON validation and degrade cases" {
+    let good = """
+{"subtasks":[{"role":"explorer","files":["src/a.blood"],"prompt":"inspect a"},{"role":"implementer","files":["src/a.blood"],"prompt":"edit a"},{"role":"implementer","files":[],"prompt":"finish"}]}
+"""
+    let plan = parse_plan_json(good)?
+    assert plan.subtasks.len() == 3
+    assert plan.subtasks[0].role == .Explorer
+    assert plan.subtasks[0].files.len() == 1
+    assert plan.subtasks[1].role == .Implementer
+    assert plan.subtasks[2].role == .Implementer
+
+    assert (try parse_plan_json("not json")).is_err()
+    assert (try parse_plan_json("{\"subtasks\":[]}")).is_err()
+    assert (try parse_plan_json("{\"subtasks\":[{\"role\":\"hacker\",\"files\":[],\"prompt\":\"x\"}]}")).is_err()
+    assert (try parse_plan_json("{\"subtasks\":[{\"role\":\"explorer\",\"files\":[],\"prompt\":\"only read\"}]}")).is_err()
+    assert (try parse_plan_json("{\"subtasks\":[{\"role\":\"implementer\",\"files\":\"bad\",\"prompt\":\"x\"}]}")).is_err()
+    assert (try parse_plan_json("{\"subtasks\":[{\"role\":\"implementer\",\"files\":[],\"prompt\":\"  \"}]}")).is_err()
+    assert (try parse_plan_json("{\"subtasks\":[{\"role\":\"implementer\",\"files\":[],\"prompt\":\"x\"}]} trailing")).is_err()
+}
+
+test "explorer report injection is bounded and sandbox uses ro-bind" {
+    provide { std.sys.Host } {
+        let big = ""
+        for _ in 0..10000 {
+            big.push("x")
+        }
+        let reports = Vec.new<str>()
+        reports.push(big)
+        let block = format_explorer_reports(reports)
+        assert block.starts_with("<zero-explorer-reports")
+        assert block.ends_with("</zero-explorer-reports>\n")
+        assert block.len() <= MAX_EXPLORER_REPORT_BYTES
+
+        let inner = Vec.new<str>()
+        inner.push("run")
+        let ro_args = build_bwrap_args("opencode", "/usr/bin/opencode", inner, "/tmp/wt", "/home/testuser", "/tmp/agents", true, true)
+        assert std.text.join(ro_args, " ").contains("--ro-bind /tmp/wt /tmp/wt")
+        let rw_args = build_bwrap_args("opencode", "/usr/bin/opencode", inner, "/tmp/wt", "/home/testuser", "/tmp/agents", true, false)
+        assert std.text.join(rw_args, " ").contains("--bind /tmp/wt /tmp/wt")
+    }
+}
+
+test "boot recovery recovers planning state" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let tmp = std.r#test.TempDir.with_prefix("zero-plan-rec-")?
+            defer tmp.close_quiet()
+            let store = Store.open(std.path.join(tmp.path(), "zero.db"))?
+            defer store.close()
+            store.create_task("tp1", "/repo", "11223344", "plan me", "main", "abc", "zero/tp1", "/wt/tp1", 2, 1000)?
+            store.transition("tp1", .Planning, "plan_start", "{}", "", 1010)?
+            assert store.has_active_for_repo("11223344", "tp2")? == true
+            let rec = store.recover_interrupted(2000)?
+            assert rec.len() == 1
+            let .Some(t) = store.get_task("tp1")? else { assert false }
+            assert t.status == "queued"
+        }
     }
 }

@@ -9,6 +9,7 @@ pub const MAX_MEMORY_BYTES: u64 = 6144
 pub const MAX_FEEDBACK_BYTES: u64 = 8192
 pub const MAX_STDERR_TAIL_BYTES: u64 = 4096
 pub const MAX_DOCS_BYTES: u64 = 8192
+pub const MAX_EXPLORER_REPORT_BYTES: u64 = 8192
 pub const MAX_SEARCH_QUERY_BYTES: u64 = 500
 pub const DEFAULT_MAX_ATTEMPTS: u64 = 2
 pub const DEFAULT_VERIFY_TIMEOUT_SEC: u64 = 300
@@ -39,6 +40,7 @@ pub fn blocked_err(msg: str) -> ZeroError {
 @derive(Copy, std.Eq, std.Show)
 pub enum TaskState {
     Queued,
+    Planning,
     Running,
     Verifying,
     Blocked,
@@ -52,6 +54,7 @@ pub enum TaskState {
 pub fn state_name(s: TaskState) -> str {
     match s {
         .Queued => "queued",
+        .Planning => "planning",
         .Running => "running",
         .Verifying => "verifying",
         .Blocked => "blocked",
@@ -66,6 +69,7 @@ pub fn state_name(s: TaskState) -> str {
 pub fn parse_state(s: str) -> Option<TaskState> {
     match s {
         "queued" => .Some(.Queued),
+        "planning" => .Some(.Planning),
         "running" => .Some(.Running),
         "verifying" => .Some(.Verifying),
         "blocked" => .Some(.Blocked),
@@ -88,7 +92,11 @@ pub fn is_terminal_state(s: TaskState) -> bool {
 pub fn can_transition(from: TaskState, to: TaskState) -> bool {
     match from {
         .Queued => match to {
-            .Running | .Cancelled | .Failed | .Blocked => true,
+            .Planning | .Running | .Cancelled | .Failed | .Blocked => true,
+            _ => false,
+        },
+        .Planning => match to {
+            .Running | .Blocked | .Failed | .Queued | .Cancelled => true,
             _ => false,
         },
         .Running => match to {
@@ -222,6 +230,143 @@ pub struct WorkerResult {
     pub outcome: OutcomeKind,
     pub retry_after_ms: Option<i64>,
     pub summary: str,
+    pub text: str,
+}
+
+pub struct Subtask {
+    pub role: Role,
+    pub files: Vec<str>,
+    pub prompt: str,
+}
+
+pub struct Plan {
+    pub subtasks: Vec<Subtask>,
+}
+
+/// Strict JSON planner schema validator (§2).
+/// Expects {"subtasks":[{"role":"explorer"|"implementer","files":[...],"prompt":"..."},...]}.
+/// Rejects invalid JSON, non-object root, missing/empty subtasks, unknown role, bad files,
+/// empty prompt, or a plan with zero implementer subtasks.
+pub fn parse_plan_json(raw: str) -> Plan fails { ZeroError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") {
+        fail fail_err("planner output is not a JSON object")
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let kind = root.kind() catch {
+        e => fail fail_err("invalid planner JSON: ${e.format()}"),
+    }
+    if kind != .Object {
+        fail fail_err("planner JSON root must be an object")
+    }
+    let arr = root.field("subtasks") catch {
+        e => fail fail_err("planner JSON missing 'subtasks': ${e.format()}"),
+    }
+    let arr_kind = arr.kind() catch {
+        e => fail fail_err("invalid planner 'subtasks': ${e.format()}"),
+    }
+    if arr_kind != .Array {
+        fail fail_err("planner 'subtasks' must be an array")
+    }
+    let subtasks = Vec.new<Subtask>()
+    let impl_count: u64 = 0
+    let idx: u64 = 0
+    loop {
+        let item_opt = arr.next_elem() catch {
+            e => fail fail_err("invalid subtask[$idx]: ${e.format()}"),
+        }
+        let .Some(item) = item_opt else { break }
+        let ik = item.kind() catch {
+            e => fail fail_err("invalid subtask[$idx]: ${e.format()}"),
+        }
+        if ik != .Object {
+            fail fail_err("subtask[$idx] must be an object")
+        }
+        let role_str = item.field("role") catch {
+            _ => fail fail_err("subtask[$idx] missing 'role'"),
+        }
+        let role_name = role_str.as_str() catch {
+            _ => fail fail_err("subtask[$idx].role must be a string"),
+        }
+        let role: Role = match role_name {
+            "explorer" => .Explorer,
+            "implementer" => {
+                impl_count += 1
+                .Implementer
+            },
+            _ => fail fail_err("subtask[$idx] has unknown role '$role_name'"),
+        }
+        let pfield = item.field("prompt") catch {
+            _ => fail fail_err("subtask[$idx] missing 'prompt'"),
+        }
+        let ptext = pfield.as_str() catch {
+            _ => fail fail_err("subtask[$idx].prompt must be a string"),
+        }
+        if ptext.trim().is_empty() {
+            fail fail_err("subtask[$idx].prompt must be non-empty")
+        }
+        let files = Vec.new<str>()
+        let fopt = item.opt_field("files") catch {
+            e => fail fail_err("subtask[$idx].files invalid: ${e.format()}"),
+        }
+        if fopt is .Some(fc) {
+            let fk = fc.kind() catch {
+                e => fail fail_err("subtask[$idx].files invalid: ${e.format()}"),
+            }
+            if fk != .Array {
+                fail fail_err("subtask[$idx].files must be an array")
+            }
+            let fcur = fc
+            let fi: u64 = 0
+            loop {
+                let fitem_opt = fcur.next_elem() catch {
+                    e => fail fail_err("subtask[$idx].files[$fi] invalid: ${e.format()}"),
+                }
+                let .Some(fitem) = fitem_opt else { break }
+                let fname = fitem.as_str() catch {
+                    _ => fail fail_err("subtask[$idx].files[$fi] must be a string"),
+                }
+                files.push(fname.clone())
+                fi += 1
+            }
+        }
+        subtasks.push(Subtask { role: role, files: files, prompt: ptext.clone() })
+        idx += 1
+    }
+    if subtasks.is_empty() {
+        fail fail_err("planner returned empty subtasks array")
+    }
+    if impl_count == 0 {
+        fail fail_err("planner returned no implementer subtask")
+    }
+    // Check there is no trailing non-whitespace garbage after the JSON object.
+    let checker = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    checker.skip_value() catch {
+        e => fail fail_err("invalid planner JSON: ${e.format()}"),
+    }
+    if !checker.at_end() {
+        fail fail_err("planner output has trailing content after JSON object")
+    }
+    Plan { subtasks: subtasks }
+}
+
+pub fn format_explorer_reports(reports: Vec<str>) -> str {
+    if reports.is_empty() {
+        return ""
+    }
+    let open = "<zero-explorer-reports note=\"read-only exploration findings; verify against code\">\n"
+    let close = "\n</zero-explorer-reports>\n"
+    let budget = if MAX_EXPLORER_REPORT_BYTES > open.len() + close.len() {
+        MAX_EXPLORER_REPORT_BYTES - open.len() - close.len()
+    } else {
+        0
+    }
+    let joined = std.text.join(reports, "\n---\n").trim().clone()
+    if joined.is_empty() {
+        return ""
+    }
+    let body = head_bytes_utf8(joined, budget)
+    "$open$body$close"
 }
 
 /// Exponential backoff: min(60s * 2^(strike-1), 30m), floored by retry_after_ms.

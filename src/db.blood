@@ -343,16 +343,16 @@ pub fn Store.has_active_for_repo(mut s: Store, repo_hash: str, exclude_id: str) 
     p.push(bsqlite.OwnedVal.text(repo_hash))
     p.push(bsqlite.OwnedVal.text(exclude_id))
     let rs = s.db.query_params(
-        "SELECT id FROM tasks WHERE repo_hash = ? AND id != ? AND status IN ('running', 'verifying') LIMIT 1;",
+        "SELECT id FROM tasks WHERE repo_hash = ? AND id != ? AND status IN ('planning', 'running', 'verifying') LIMIT 1;",
         p.view_of(),
     ) catch { e => fail db_err("has_active_for_repo", e) }
     rs.len() > 0
 }
 
-/// Find tasks left in running/verifying from an earlier crash, return their (id, active_pid) pairs after moving them to queued.
+/// Find tasks left in planning/running/verifying from an earlier crash, return their (id, active_pid) pairs after moving them to queued.
 pub fn Store.recover_interrupted(mut s: Store, ts_ms: i64) -> Vec<str> needs { std.sys.Fs } fails { ZeroError } {
     let rs = s.db.query(
-        "SELECT id, active_pid, status FROM tasks WHERE status IN ('running', 'verifying');",
+        "SELECT id, active_pid, status FROM tasks WHERE status IN ('planning', 'running', 'verifying');",
     ) catch { e => fail db_err("recover_select", e) }
     let recovered = Vec.new<str>()
     for i in 0..rs.len() {

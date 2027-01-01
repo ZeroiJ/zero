@@ -166,6 +166,7 @@ pub fn build_bwrap_args(
     home: str,
     agents_dir: str,
     mount_opencode_agents: bool,
+    read_only_worktree: bool = false,
 ) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let args = Vec.new<str>()
     args.push("--ro-bind")
@@ -251,8 +252,8 @@ pub fn build_bwrap_args(
         push_ro_if_exists(mut args, std.path.join(gem_dir, "config"))
     }
 
-    // Worktree is the sole read-write repo location.
-    args.push("--bind")
+    // Worktree is rw for implementers and kernel-enforced ro for planner/explorers (§2).
+    args.push(if read_only_worktree { "--ro-bind" } else { "--bind" })
     args.push(worktree.clone())
     args.push(worktree.clone())
 
@@ -409,7 +410,14 @@ pub fn build_worker_invocation(
     let oc_agents = std.path.join(oc_dir, "agents")
     let created_oc = mut_mount_agents && !(std.sys.Fs.exists(oc_dir) catch { std.sys.IoError { .. } => false })
     let created_ag = mut_mount_agents && !(std.sys.Fs.exists(oc_agents) catch { std.sys.IoError { .. } => false })
-    let bwrap_args = build_bwrap_args(provider, inner_resolved, inner_args, worktree, home, agents_dir, mut_mount_agents)
+    let is_ro = match role { .Explorer => true, .Implementer => false }
+    // When worktree is ro-bound, pre-create the mountpoint on the host so bwrap can overlay agents_dir.
+    if is_ro && created_ag {
+        std.sys.Fs.make_dir_all(oc_agents) catch {
+            e => fail env_err("failed to create explorer agent mountpoint ${e.path}"),
+        }
+    }
+    let bwrap_args = build_bwrap_args(provider, inner_resolved, inner_args, worktree, home, agents_dir, mut_mount_agents, is_ro)
     WorkerInvocation {
         program: bwrap_bin,
         args: bwrap_args,
@@ -488,6 +496,7 @@ pub fn classify_error(text: str, exit_code: i64, timed_out: bool) -> OutcomeKind
 pub fn parse_opencode_result(stdout: str, stderr: str, exit_code: i64, timed_out: bool) -> WorkerResult {
     let session_id = ""
     let err_msg = ""
+    let texts = Vec.new<str>()
     for line in stdout.lines() {
         let trimmed = line.trim()
         if trimmed.is_empty() || !trimmed.starts_with("{") {
@@ -500,6 +509,13 @@ pub fn parse_opencode_result(stdout: str, stderr: str, exit_code: i64, timed_out
             session_id = sid.clone()
         }
         let ev_type = (cur.opt_str("type") catch { std.json.Bad { .. } => .None }) ?? ""
+        if ev_type == "text" {
+            if (cur.opt_field("part") catch { std.json.Bad { .. } => .None }) is .Some(pc) {
+                if (pc.opt_str("text") catch { std.json.Bad { .. } => .None }) is .Some(t) && !t.is_empty() {
+                    texts.push(t.clone())
+                }
+            }
+        }
         if ev_type == "error" {
             if (cur.opt_field("error") catch { std.json.Bad { .. } => .None }) is .Some(ec) {
                 let et = (ec.opt_str("type") catch { std.json.Bad { .. } => .None }) ?? ""
@@ -522,6 +538,7 @@ pub fn parse_opencode_result(stdout: str, stderr: str, exit_code: i64, timed_out
         outcome: outcome,
         retry_after_ms: parse_retry_after_ms(combined),
         summary: summary,
+        text: std.text.join(texts, "\n"),
     }
 }
 
@@ -529,6 +546,7 @@ pub fn parse_agy_result(stdout: str, stderr: str, exit_code: i64, timed_out: boo
     let session_id = ""
     let err_msg = ""
     let status_str = ""
+    let response_text = ""
     let trimmed = stdout.trim()
     // Find last JSON object line (agy prints human Error: lines before the JSON envelope).
     let json_line = ""
@@ -545,6 +563,7 @@ pub fn parse_agy_result(stdout: str, stderr: str, exit_code: i64, timed_out: boo
         }
         status_str = (cur.opt_str("status") catch { std.json.Bad { .. } => .None }) ?? ""
         err_msg = (cur.opt_str("error") catch { std.json.Bad { .. } => .None }) ?? ""
+        response_text = (cur.opt_str("response") catch { std.json.Bad { .. } => .None }) ?? ""
     }
     let failed = exit_code != 0 || status_str == "ERROR" || !err_msg.is_empty()
     let combined = "$err_msg\n$stderr\n$stdout"
@@ -561,6 +580,7 @@ pub fn parse_agy_result(stdout: str, stderr: str, exit_code: i64, timed_out: boo
         outcome: outcome,
         retry_after_ms: parse_retry_after_ms(combined),
         summary: summary,
+        text: response_text.clone(),
     }
 }
 
@@ -574,6 +594,19 @@ pub fn parse_worker_result(
     match provider {
         "opencode" => parse_opencode_result(stdout, stderr, exit_code, timed_out),
         "agy" => parse_agy_result(stdout, stderr, exit_code, timed_out),
-        _ => parse_opencode_result(stdout, stderr, exit_code, timed_out),
+        _ => {
+            let parsed = parse_opencode_result(stdout, stderr, exit_code, timed_out)
+            if parsed.text.is_empty() && parsed.outcome == .Ok {
+                WorkerResult {
+                    session_id: parsed.session_id,
+                    outcome: parsed.outcome,
+                    retry_after_ms: parsed.retry_after_ms,
+                    summary: parsed.summary,
+                    text: stdout.trim().clone(),
+                }
+            } else {
+                parsed
+            }
+        },
     }
 }
