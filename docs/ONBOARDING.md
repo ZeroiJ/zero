@@ -11,12 +11,12 @@ No cloud telemetry, no paid-only dependencies, no Chromium. Everything runs on y
 ## Mental model
 
 ```text
-queued ──▶ running ──▶ verifying ──▶ review_ready ──▶ approved
-              │            │              └─────────▶ rejected
-              │            └──(gate fail, attempts left)──▶ running
-              ├──(all providers rate-limited)──▶ blocked ──▶ queued (after wake time)
-              ├──(attempts exhausted / unrecoverable)──▶ failed
-              └──(cancel requested at stage boundary)──▶ cancelled
+queued ──▶ planning ──▶ running ──▶ verifying ──▶ review_ready ──▶ approved
+                │            │            │              └─────────▶ rejected
+                │            │            └──(gate fail, attempts left)──▶ running
+                ├────────────┴──(all providers rate-limited)──▶ blocked ──▶ queued (after wake time)
+                ├────────────┴──(attempts exhausted / unrecoverable)──▶ failed
+                └────────────┴──(cancel requested / active pgid killed)──▶ cancelled
 ```
 
 Key invariants worth remembering:

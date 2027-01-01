@@ -8,7 +8,7 @@
 
 Zero takes a task for a git repository, runs a headless coding agent inside a sandboxed worktree, enforces the repository's verification gate, retries with feedback, and stops for a human `approve` or `reject`. State lives locally in SQLite; project memory lives in [Etch](https://tryetch.site). No cloud telemetry, no paid-only dependencies, no Chromium.
 
-> **Status:** `zero-core` v0 is complete and verified against both fake providers and a live `opencode` (`opencode/deepseek-v4.1-flash-free`) smoke test inside `bwrap`. `agy` requires `agy login` before it can act as a fallback.
+> **Status:** `zero-core` v0 and v0.1a (planner + read-only explorer, CLI only) are complete and verified against fake providers inside `bwrap`, plus a live `opencode` (`opencode/deepseek-v4.1-flash-free`) smoke test for v0. `agy` requires `agy login` before it can act as a fallback.
 
 ## What v0 does
 
@@ -17,11 +17,13 @@ zero run <repo> "<task>"
   1. Validate .zero/factory.yaml
   2. Pre-flight: search Etch for relevant project memories and inject them (6 KiB cap)
   3. Create an isolated git worktree + branch zero/<task-id>
-  4. Run a worker (opencode, fallback agy) inside bwrap with a read-only Blood Browser CLI
-  5. Run the repo's verify commands in the worktree
-  6. On gate failure: feed back the last 8 KiB of output and retry in the same worktree
-  7. On gate pass: write diff.patch + deterministic retro + Etch save, then wait at review_ready
-  8. Human runs zero approve (merge --no-ff + cleanup) or zero reject [--cleanup]
+  4. Planning (`planning`): ask the configured provider chain (read-only) for strict JSON subtasks; on invalid JSON, timeout, empty subtasks, unknown role, or zero implementers, log `plan_degraded` and downgrade to one implementer with the original prompt
+  5. Run any read-only explorer subtasks sequentially (`--ro-bind` worktree + `zero-explorer`/`--mode plan`); inject combined reports (capped at 8 KiB) into implementer prompts
+  6. Run implementer subtask(s) sequentially inside the same rw `bwrap` worktree with a read-only Blood Browser CLI
+  7. Run the repo's verify commands once per attempt in the worktree
+  8. On gate failure: feed back the last 8 KiB of output and retry in the same worktree
+  9. On gate pass: write diff.patch + deterministic retro + Etch save, then wait at review_ready
+  10. Human runs zero approve (merge --no-ff + cleanup) or zero reject [--cleanup]
 ```
 
 If all providers are rate-limited/unavailable the task becomes `blocked`; infra failures fall back within the same attempt. If the process dies mid-task, boot recovery requeues interrupted work from the write-ahead `task_events` log.
@@ -30,9 +32,10 @@ If all providers are rate-limited/unavailable the task becomes `blocked`; infra 
 
 | Included in v0 (`zero-core`) | Deferred |
 |---|---|
-| Single worker per task, one worktree per task | v0.1: planner JSON fan-out, read-only explorer, `zero daemon` + HTTP API, `ntfy`, lesson promotion, browser evidence config |
-| `opencode` → `agy` fallback with backoff | v0.2: parallel implementers, Ollama adapter, egress-restricted sandbox |
-| Verification gate + retry-with-feedback | Later: mobile PWA, analytics/dashboard, multi-user |
+| `planning` state + strict JSON planner (downgrades on bad output) | v0.1: `zero daemon` + HTTP API, `ntfy`, lesson promotion, browser evidence config |
+| Sequential read-only explorer (`--ro-bind` worktree) + sequential implementers (single gate) | v0.2: parallel implementers, Ollama adapter, egress-restricted sandbox |
+| `opencode` → `agy` fallback with backoff | Later: mobile PWA, analytics/dashboard, multi-user |
+| Verification gate + retry-with-feedback | |
 | Etch pre-flight injection + deterministic post-flight save + lessons | |
 | SQLite state, write-ahead events, crash recovery, single-instance lock | |
 | Approve/reject/cleanup CLI, artifacts, bwrap sandbox, Blood Browser CLI | |
