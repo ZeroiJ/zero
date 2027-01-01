@@ -15,6 +15,8 @@ pub const DEFAULT_MAX_ATTEMPTS: u64 = 2
 pub const DEFAULT_VERIFY_TIMEOUT_SEC: u64 = 300
 pub const DEFAULT_WORKER_TIMEOUT_SEC: u64 = 900
 pub const DEFAULT_TASK_TIMEOUT_SEC: u64 = 1800
+pub const DEFAULT_API_PORT: u16 = 7777
+pub const MAX_API_BODY_BYTES: u64 = 65536
 pub const BACKOFF_BASE_MS: i64 = 60000
 pub const BACKOFF_MAX_MS: i64 = 1800000
 pub const AUTH_BLOCK_MS: i64 = 3600000
@@ -167,6 +169,7 @@ pub struct Task {
     pub max_attempts: u64,
     pub cancel_requested: bool,
     pub active_pid: i64,
+    pub blocked_until_ms: i64,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub finished_at_ms: Option<i64>,
@@ -216,6 +219,36 @@ pub struct FactoryConfig {
     pub workers: Vec<str>,
 }
 
+pub struct WorkerEnv {
+    pub home: str,
+    pub path: str,
+    pub unsandboxed: bool,
+    pub blood_browser_bin: str,
+    pub opencode_bin: str,
+    pub agy_bin: str,
+    pub fake_worker_bin: str,
+    pub etch_bin: str,
+    pub etch_db: str,
+}
+
+pub fn capture_worker_env() -> WorkerEnv needs { std.sys.Env } fails { ZeroError } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(h) if !h.is_empty() => h,
+        _ => fail env_err("HOME environment variable is not set"),
+    }
+    WorkerEnv {
+        home: home,
+        path: std.sys.Env.var("PATH") ?? "/usr/bin:/bin",
+        unsandboxed: (std.sys.Env.var("ZERO_UNSANDBOXED") ?? "") == "1",
+        blood_browser_bin: std.sys.Env.var("ZERO_BLOOD_BROWSER_BIN") ?? "",
+        opencode_bin: std.sys.Env.var("ZERO_OPENCODE_BIN") ?? "",
+        agy_bin: std.sys.Env.var("ZERO_AGY_BIN") ?? "",
+        fake_worker_bin: std.sys.Env.var("ZERO_FAKE_WORKER_BIN") ?? "",
+        etch_bin: std.sys.Env.var("ZERO_ETCH_BIN") ?? "etch",
+        etch_db: std.sys.Env.var("ZERO_ETCH_DB") ?? "",
+    }
+}
+
 pub struct ZeroConfig {
     pub data_dir: str,
     pub default_workers: Vec<str>,
@@ -223,6 +256,8 @@ pub struct ZeroConfig {
     pub task_timeout_sec: u64,
     pub opencode_model: str,
     pub agy_model: str,
+    pub api_port: u16,
+    pub api_token: std.Redacted<str>,
 }
 
 pub struct WorkerResult {

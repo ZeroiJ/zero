@@ -45,10 +45,11 @@ fn row_to_task(row: view bsqlite.OutRow) -> Task {
         max_attempts: val_i64(row, 10).to_u64(),
         cancel_requested: val_i64(row, 11) != 0,
         active_pid: val_i64(row, 12),
-        created_at_ms: val_i64(row, 13),
-        updated_at_ms: val_i64(row, 14),
-        finished_at_ms: val_opt_i64(row, 15),
-        error: val_str(row, 16).clone(),
+        blocked_until_ms: val_i64(row, 13),
+        created_at_ms: val_i64(row, 14),
+        updated_at_ms: val_i64(row, 15),
+        finished_at_ms: val_opt_i64(row, 16),
+        error: val_str(row, 17).clone(),
     }
 }
 
@@ -70,6 +71,7 @@ CREATE TABLE IF NOT EXISTS tasks(
   max_attempts INTEGER NOT NULL,
   cancel_requested INTEGER NOT NULL DEFAULT 0,
   active_pid INTEGER NOT NULL DEFAULT 0,
+  blocked_until_ms INTEGER NOT NULL DEFAULT 0,
   merge_commit TEXT NOT NULL DEFAULT '',
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL,
@@ -111,6 +113,19 @@ CREATE TABLE IF NOT EXISTS lessons(
 );
 """
     let _ = db.exec(ddl) catch { e => fail db_err("schema", e) }
+    // Migrate existing pre-v0.1b databases that lack blocked_until_ms.
+    let cols = db.query("PRAGMA table_info(tasks);") catch { e => fail db_err("pragma tasks", e) }
+    let has_blocked = false
+    for i in 0..cols.len() {
+        if cols.get(i) is .Some(row) && val_str(row, 1) == "blocked_until_ms" {
+            has_blocked = true
+        }
+    }
+    if !has_blocked {
+        let _ = db.exec("ALTER TABLE tasks ADD COLUMN blocked_until_ms INTEGER NOT NULL DEFAULT 0;") catch {
+            e => fail db_err("migrate blocked_until_ms", e),
+        }
+    }
 }
 
 pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { ZeroError } {
@@ -209,7 +224,7 @@ pub fn Store.get_task(mut s: Store, id: str) -> Option<Task> needs { std.sys.Fs 
     let p = Vec.new<bsqlite.OwnedVal>()
     p.push(bsqlite.OwnedVal.text(id))
     let rs = s.db.query_params(
-        "SELECT id, repo, repo_hash, prompt, base_branch, base_commit, branch, worktree, status, attempt, max_attempts, cancel_requested, active_pid, created_at_ms, updated_at_ms, finished_at_ms, error FROM tasks WHERE id = ?;",
+        "SELECT id, repo, repo_hash, prompt, base_branch, base_commit, branch, worktree, status, attempt, max_attempts, cancel_requested, active_pid, blocked_until_ms, created_at_ms, updated_at_ms, finished_at_ms, error FROM tasks WHERE id = ?;",
         p.view_of(),
     ) catch { e => fail db_err("get_task", e) }
     match rs.get(0) {
@@ -220,7 +235,7 @@ pub fn Store.get_task(mut s: Store, id: str) -> Option<Task> needs { std.sys.Fs 
 
 pub fn Store.list_tasks(mut s: Store) -> Vec<Task> needs { std.sys.Fs } fails { ZeroError } {
     let rs = s.db.query(
-        "SELECT id, repo, repo_hash, prompt, base_branch, base_commit, branch, worktree, status, attempt, max_attempts, cancel_requested, active_pid, created_at_ms, updated_at_ms, finished_at_ms, error FROM tasks ORDER BY created_at_ms DESC;",
+        "SELECT id, repo, repo_hash, prompt, base_branch, base_commit, branch, worktree, status, attempt, max_attempts, cancel_requested, active_pid, blocked_until_ms, created_at_ms, updated_at_ms, finished_at_ms, error FROM tasks ORDER BY created_at_ms DESC;",
     ) catch { e => fail db_err("list_tasks", e) }
     let out = Vec.new<Task>()
     for i in 0..rs.len() {
@@ -440,6 +455,78 @@ pub fn Store.get_worker_runs(mut s: Store, task_id: str) -> Vec<WorkerRun> needs
         })
     }
     out
+}
+
+pub fn Store.set_blocked_until(mut s: Store, id: str, wake_ms: i64, ts_ms: i64) needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.Int(wake_ms))
+    p.push(bsqlite.OwnedVal.Int(ts_ms))
+    p.push(bsqlite.OwnedVal.text(id))
+    let _ = s.db.exec_params("UPDATE tasks SET blocked_until_ms = ?, updated_at_ms = ? WHERE id = ?;", p.view_of()) catch {
+        e => fail db_err("set_blocked_until", e),
+    }
+}
+
+/// Move blocked tasks whose wake time has passed back to queued with an `unblocked` event.
+pub fn Store.requeue_due_blocked(mut s: Store, now: i64) -> u64 needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.Int(now))
+    let rs = s.db.query_params(
+        "SELECT id FROM tasks WHERE status = 'blocked' AND blocked_until_ms > 0 AND blocked_until_ms <= ?;",
+        p.view_of(),
+    ) catch { e => fail db_err("select_due_blocked", e) }
+    let count: u64 = 0
+    for i in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        let tid = val_str(row, 0).clone()
+        let _ = s.db.transaction_immediate() { tx =>
+            let up = Vec.new<bsqlite.OwnedVal>()
+            up.push(bsqlite.OwnedVal.Int(now))
+            up.push(bsqlite.OwnedVal.text(tid))
+            let _ = tx.exec_params(
+                "UPDATE tasks SET status = 'queued', blocked_until_ms = 0, error = '', updated_at_ms = ? WHERE id = ?;",
+                up.view_of(),
+            )?
+            let ep = Vec.new<bsqlite.OwnedVal>()
+            ep.push(bsqlite.OwnedVal.text(tid))
+            ep.push(bsqlite.OwnedVal.Int(now))
+            ep.push(bsqlite.OwnedVal.text("unblocked"))
+            ep.push(bsqlite.OwnedVal.text("{\"status\":\"queued\"}"))
+            let _ = tx.exec_params(
+                "INSERT INTO task_events(task_id, ts_ms, kind, data_json) VALUES (?, ?, ?, ?);",
+                ep.view_of(),
+            )?
+            ()
+        } catch { e => fail db_err("requeue_due_blocked", e) }
+        count += 1
+    }
+    count
+}
+
+pub fn Store.earliest_blocked_wake(mut s: Store) -> Option<i64> needs { std.sys.Fs } fails { ZeroError } {
+    let rs = s.db.query(
+        "SELECT MIN(blocked_until_ms) FROM tasks WHERE status = 'blocked' AND blocked_until_ms > 0;",
+    ) catch { e => fail db_err("earliest_blocked_wake", e) }
+    match rs.get(0) {
+        .Some(row) => val_opt_i64(row, 0),
+        .None => .None,
+    }
+}
+
+/// Pick the oldest queued task whose repo has no active (planning/running/verifying) task.
+pub fn Store.next_runnable_queued(mut s: Store) -> Option<str> needs { std.sys.Fs } fails { ZeroError } {
+    let rs = s.db.query(
+        "SELECT id, repo_hash FROM tasks WHERE status = 'queued' ORDER BY created_at_ms ASC;",
+    ) catch { e => fail db_err("next_runnable_queued", e) }
+    for i in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        let tid = val_str(row, 0).clone()
+        let rh = val_str(row, 1).clone()
+        if !s.has_active_for_repo(rh, tid)? {
+            return .Some(tid)
+        }
+    }
+    .None
 }
 
 pub fn Store.get_events(mut s: Store, task_id: str) -> Vec<TaskEvent> needs { std.sys.Fs } fails { ZeroError } {

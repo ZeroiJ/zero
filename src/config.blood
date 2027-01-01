@@ -160,6 +160,36 @@ pub fn load_factory_config(repo_realpath: str) -> FactoryConfig needs { std.sys.
     parse_factory_yaml(text)?
 }
 
+pub const API_TOKEN_HELP: str = """
+missing api.token for zero daemon.
+Generate one and save it to ~/.config/zero/config.yaml (mode 0600):
+  openssl rand -hex 32
+  chmod 600 ~/.config/zero/config.yaml
+Example:
+  api:
+    port: 7777
+    token: "<generated secret>"
+Or set ZERO_API_TOKEN for development/tests.
+"""
+
+pub fn require_api_token(cfg: ZeroConfig) -> std.Redacted<str> fails { ZeroError } {
+    let tok = cfg.api_token.expose().trim()
+    if tok.is_empty() {
+        fail env_err(API_TOKEN_HELP)
+    }
+    std.Redacted.new(tok.clone())
+}
+
+pub fn parse_api_port_str(s: str) -> u16 fails { ZeroError } {
+    let p = std.num.parse_u64(s.trim()) catch {
+        Malformed { .. } | std.Overflow { .. } => fail env_err("invalid api.port '$s' (expected 1..65535)"),
+    }
+    if p == 0 || p > 65535 {
+        fail env_err("api.port must be in 1..65535 (got $p)")
+    }
+    p.to_u16()
+}
+
 pub fn parse_zero_config(content: str, fallback_data_dir: str) -> ZeroConfig fails { ZeroError } {
     let doc = yaml.Doc.parse(std.bytes.of_str(content).view_of()) catch {
         e => fail env_err("invalid ~/.config/zero/config.yaml: $e")
@@ -172,6 +202,8 @@ pub fn parse_zero_config(content: str, fallback_data_dir: str) -> ZeroConfig fai
             task_timeout_sec: DEFAULT_TASK_TIMEOUT_SEC,
             opencode_model: "",
             agy_model: "",
+            api_port: DEFAULT_API_PORT,
+            api_token: std.Redacted.new(""),
         }
     }
     if doc.kind(root) != .Map {
@@ -223,6 +255,25 @@ pub fn parse_zero_config(content: str, fallback_data_dir: str) -> ZeroConfig fai
         },
         _ => "",
     }
+    let api_port: u16 = DEFAULT_API_PORT
+    let api_token_raw = ""
+    if doc.get(root, "api") is .Some(api_node) {
+        if doc.kind(api_node) != .Map {
+            fail env_err("config.yaml 'api' must be a mapping")
+        }
+        if doc.get(api_node, "port") is .Some(pnode) {
+            match doc.as_u64(pnode) {
+                .Some(p) if p > 0 && p <= 65535 => { api_port = p.to_u16() },
+                _ => fail env_err("config.yaml api.port must be in 1..65535"),
+            }
+        }
+        if doc.get(api_node, "token") is .Some(tnode) {
+            match doc.as_str(tnode) {
+                .Some(s) => { api_token_raw = s.trim().clone() },
+                .None => fail env_err("config.yaml api.token must be a string"),
+            }
+        }
+    }
     ZeroConfig {
         data_dir: data_dir.clone(),
         default_workers: workers,
@@ -230,6 +281,37 @@ pub fn parse_zero_config(content: str, fallback_data_dir: str) -> ZeroConfig fai
         task_timeout_sec: task_timeout_sec,
         opencode_model: opencode_model.clone(),
         agy_model: agy_model.clone(),
+        api_port: api_port,
+        api_token: std.Redacted.new(api_token_raw),
+    }
+}
+
+pub fn apply_zero_env_overrides(cfg: ZeroConfig) -> ZeroConfig needs { std.sys.Env } fails { ZeroError } {
+    let data_dir = match std.sys.Env.var("ZERO_DATA_DIR") {
+        .Some(d) if !d.is_empty() => d,
+        _ => cfg.data_dir.clone(),
+    }
+    let api_port = match std.sys.Env.var("ZERO_API_PORT") {
+        .Some(p) if !p.trim().is_empty() => parse_api_port_str(p)?,
+        _ => cfg.api_port,
+    }
+    let api_token = match std.sys.Env.var("ZERO_API_TOKEN") {
+        .Some(t) => std.Redacted.new(t.trim().clone()),
+        .None => std.Redacted.new(cfg.api_token.expose().to_owned()),
+    }
+    let workers = Vec.with_capacity<str>(cfg.default_workers.len())
+    for w in cfg.default_workers {
+        workers.push(w.clone())
+    }
+    ZeroConfig {
+        data_dir: data_dir,
+        default_workers: workers,
+        worker_timeout_sec: cfg.worker_timeout_sec,
+        task_timeout_sec: cfg.task_timeout_sec,
+        opencode_model: cfg.opencode_model.clone(),
+        agy_model: cfg.agy_model.clone(),
+        api_port: api_port,
+        api_token: api_token,
     }
 }
 
@@ -239,31 +321,23 @@ pub fn load_zero_config() -> ZeroConfig needs { std.sys.Env, std.sys.Fs } fails 
     let exists = std.sys.Fs.exists(path) catch {
         e => fail env_err("failed to check $path: ${e.path}")
     }
-    if !exists {
-        return ZeroConfig {
+    let base = if !exists {
+        ZeroConfig {
             data_dir: fallback,
             default_workers: default_workers(),
             worker_timeout_sec: DEFAULT_WORKER_TIMEOUT_SEC,
             task_timeout_sec: DEFAULT_TASK_TIMEOUT_SEC,
             opencode_model: "",
             agy_model: "",
+            api_port: DEFAULT_API_PORT,
+            api_token: std.Redacted.new(""),
         }
+    } else {
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { path: p, .. } => fail env_err("failed to read $p"),
+            Malformed { .. } => fail env_err("$path is not valid UTF-8"),
+        }
+        parse_zero_config(text, fallback)?
     }
-    let text = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { path: p, .. } => fail env_err("failed to read $p"),
-        Malformed { .. } => fail env_err("$path is not valid UTF-8"),
-    }
-    let cfg = parse_zero_config(text, fallback)?
-    // Env override always wins for isolated tests.
-    match std.sys.Env.var("ZERO_DATA_DIR") {
-        .Some(d) if !d.is_empty() => ZeroConfig {
-            data_dir: d,
-            default_workers: cfg.default_workers,
-            worker_timeout_sec: cfg.worker_timeout_sec,
-            task_timeout_sec: cfg.task_timeout_sec,
-            opencode_model: cfg.opencode_model,
-            agy_model: cfg.agy_model,
-        },
-        _ => cfg,
-    }
+    apply_zero_env_overrides(base)?
 }

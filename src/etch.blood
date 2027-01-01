@@ -5,6 +5,13 @@ pub struct EtchClient {
     pub db_path: str,
 }
 
+pub fn etch_client_from_env(wenv: WorkerEnv) -> EtchClient {
+    EtchClient {
+        bin: if wenv.etch_bin.is_empty() { "etch" } else { wenv.etch_bin.clone() },
+        db_path: wenv.etch_db.clone(),
+    }
+}
+
 pub fn default_etch_client() -> EtchClient needs { std.sys.Env } {
     let bin = match std.sys.Env.var("ZERO_ETCH_BIN") {
         .Some(b) if !b.is_empty() => b,

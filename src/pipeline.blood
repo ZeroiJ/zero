@@ -265,13 +265,14 @@ fn run_worker_with_fallback(
     worktree: str,
     artifacts_dir: str,
     zero_cfg: ZeroConfig,
+    wenv: WorkerEnv,
     workers: Vec<str>,
     full_prompt: str,
     retry_prompt: str,
     last_provider: str,
     last_session_id: str,
     mut providers_used: str,
-) -> WorkerCallOutcome needs { std.sys.Host } fails { ZeroError } {
+) -> WorkerCallOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ZeroError } {
     let now = now_ms()
     let earliest_wake: i64 = 0
     let available = Vec.new<str>()
@@ -296,7 +297,8 @@ fn run_worker_with_fallback(
     let saw_timeout = false
     for prov in available {
         let same_session = !retry_prompt.is_empty() && last_provider == prov && !last_session_id.is_empty()
-        let inv = build_worker_invocation(
+        let inv = build_worker_invocation_env(
+            wenv,
             prov,
             task_id,
             role,
@@ -382,11 +384,36 @@ fn single_implementer_subtask(prompt: str) -> Vec<Subtask> {
     v
 }
 
-pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host } fails { ZeroError } {
+fn transition_blocked(
+    mut store: Store,
+    task_id: str,
+    wake_ms: i64,
+    err: str,
+) -> RunSummary needs { std.sys.Fs, std.sys.Clock } fails { ZeroError } {
+    let ts = now_ms()
+    let wake_msg = "blocked until $wake_ms ms ($err)"
+    store.set_blocked_until(task_id, wake_ms, ts)?
+    store.transition(task_id, .Blocked, "all_providers_blocked", "{\"blocked_until_ms\":$wake_ms}", wake_msg, ts)?
+    RunSummary { exit_code: EXIT_BLOCKED, task_id: task_id.clone(), status: "blocked", message: wake_msg }
+}
+
+pub struct SubmittedTask {
+    pub task_id: str,
+    pub status: str,
+}
+
+/// Validate prompt, repo, factory.yaml, bwrap availability, and pre-flight Etch search;
+/// create artifacts dir + prompt.md and insert a `queued` task.
+/// Caller must hold `daemon.lock` (daemon or direct CLI).
+pub fn submit_task_unlocked(
+    mut store: Store,
+    zero_cfg: ZeroConfig,
+    repo_arg: str,
+    prompt: str,
+) -> SubmittedTask needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { ZeroError } {
     if prompt.trim().is_empty() {
         fail env_err("task prompt cannot be empty")
     }
-    let zero_cfg = load_zero_config()?
     let repo_realpath = resolve_repo_root(repo_arg)?
     let repo_name = repo_basename(repo_realpath)
     let rhash = repo_hash8(repo_realpath)
@@ -396,15 +423,7 @@ pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host }
         let _ = require_bwrap()?
     }
 
-    let lock = acquire_instance_lock(zero_cfg.data_dir)?
-    defer lock.release()
-
-    let db_path = std.path.join(zero_cfg.data_dir, "zero.db")
-    let store = Store.open(db_path)?
-    defer store.close()
-    boot_recover(mut store)?
-
-    // Pre-flight Etch search (fail loudly with exit 3 before creating a worktree).
+    // Pre-flight Etch search (fail loudly with exit 3 before creating a task or worktree).
     let etch_client = default_etch_client()
     let raw_memories = etch_search(etch_client, repo_realpath, prompt)?
     let memory_block = format_memory_block(raw_memories)
@@ -422,6 +441,9 @@ pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host }
     let docs_block = load_docs_block(repo_realpath, repo_lessons_path(zero_cfg.data_dir, rhash))
     let full_initial_prompt = compose_prompt(prompt, memory_block, docs_block, "")
     write_text_checked(std.path.join(artifacts_dir, "prompt.md"), full_initial_prompt)?
+    if !memory_block.is_empty() {
+        write_text_checked(std.path.join(artifacts_dir, "memory.txt"), memory_block)?
+    }
 
     store.create_task(
         task_id,
@@ -435,20 +457,70 @@ pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host }
         factory.max_attempts,
         now_ms(),
     )?
+    SubmittedTask { task_id: task_id.clone(), status: "queued" }
+}
 
-    if store.has_active_for_repo(rhash, task_id)? {
-        let msg = "another task is already active for repo $repo_realpath; task $task_id queued"
-        return RunSummary { exit_code: EXIT_BLOCKED, task_id: task_id, status: "queued", message: msg }
+/// Execute a `queued` task through planning -> explorer -> implementer -> gate -> retry -> retro -> etch save.
+/// Safe to re-enter after crash recovery or blocked-task requeue (reuses existing worktree if present).
+/// Caller must hold `daemon.lock`.
+pub fn execute_queued_task(
+    mut store: Store,
+    db_path: str,
+    zero_cfg: ZeroConfig,
+    wenv: WorkerEnv,
+    task_id: str,
+) -> RunSummary needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ZeroError } {
+    let .Some(task) = store.get_task(task_id)? else {
+        fail env_err("task not found: $task_id")
     }
+    if task.status != "queued" {
+        fail env_err("task $task_id is in state '${task.status}', expected 'queued'")
+    }
+    if store.has_active_for_repo(task.repo_hash, task_id)? {
+        let msg = "another task is already active for repo ${task.repo}; task $task_id queued"
+        return RunSummary { exit_code: EXIT_BLOCKED, task_id: task_id.clone(), status: "queued", message: msg }
+    }
+    let repo_realpath = task.repo.clone()
+    let repo_name = repo_basename(repo_realpath)
+    let rhash = task.repo_hash.clone()
+    let prompt = task.prompt.clone()
+    let base_commit = task.base_commit.clone()
+    let branch = task.branch.clone()
+    let worktree = task.worktree.clone()
+    let artifacts_dir = task_artifacts_dir(zero_cfg.data_dir, task_id)
+    std.sys.Fs.make_dir_all(artifacts_dir) catch {
+        e => fail env_err("failed to create artifacts dir ${e.path}"),
+    }
+    let factory = load_factory_config(repo_realpath)?
+    let etch_client = etch_client_from_env(wenv)
+    let mem_path = std.path.join(artifacts_dir, "memory.txt")
+    let memory_block = if (std.sys.Fs.exists(mem_path) catch { std.sys.IoError { .. } => false }) {
+        std.sys.Fs.read_text(mem_path) catch {
+            std.sys.IoError { path: p, .. } => {
+                std.sys.Stdio.eprintln("warn: could not read $p")
+                ""
+            },
+            Malformed { .. } => {
+                std.sys.Stdio.eprintln("warn: $mem_path is not valid UTF-8")
+                ""
+            },
+        }
+    } else {
+        ""
+    }
+    let docs_block = load_docs_block(repo_realpath, repo_lessons_path(zero_cfg.data_dir, rhash))
 
-    store.append_event(task_id, "intent", "{\"action\":\"worktree_add\",\"branch\":${json_escape(branch)}}", now_ms())?
-    create_worktree(repo_realpath, branch, worktree, base_commit) catch {
-        e => {
-            store.transition(task_id, .Failed, "worktree_error", "{\"error\":${json_escape(e.msg)}}", e.msg, now_ms())?
-            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "failed", message: e.msg }
-        },
+    let wt_exists = std.sys.Fs.exists(worktree) catch { std.sys.IoError { .. } => false }
+    if !wt_exists {
+        store.append_event(task_id, "intent", "{\"action\":\"worktree_add\",\"branch\":${json_escape(branch)}}", now_ms())?
+        create_worktree(repo_realpath, branch, worktree, base_commit) catch {
+            e => {
+                store.transition(task_id, .Failed, "worktree_error", "{\"error\":${json_escape(e.msg)}}", e.msg, now_ms())?
+                return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "failed", message: e.msg }
+            },
+        }
+        store.append_event(task_id, "worktree_created", "{\"worktree\":${json_escape(worktree)}}", now_ms())?
     }
-    store.append_event(task_id, "worktree_created", "{\"worktree\":${json_escape(worktree)}}", now_ms())?
 
     let task_start_ms = now_ms()
     let task_deadline_ms = task_start_ms + zero_cfg.task_timeout_sec.to_i64() * 1000
@@ -461,17 +533,15 @@ pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host }
     let implementers = Vec.new<Subtask>()
     match run_worker_with_fallback(
         mut store, db_path, task_id, 0, .Explorer, "plan", worktree, artifacts_dir,
-        zero_cfg, factory.workers, planner_prompt, "", "", "", mut providers_used,
+        zero_cfg, wenv, factory.workers, planner_prompt, "", "", "", mut providers_used,
     )? {
         .Cancelled { provider, res } => {
             record_cmd_event(mut store, task_id, "worker_cancelled", "$provider (plan)", res)?
             store.transition(task_id, .Cancelled, "cancelled", "{}", "cancelled by user", now_ms())?
-            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "cancelled", message: "task $task_id cancelled\nworktree: $worktree\nartifacts: $artifacts_dir" }
+            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "cancelled", message: "task $task_id cancelled\nworktree: $worktree\nartifacts: $artifacts_dir" }
         },
         .Blocked { wake_ms, err } => {
-            let wake_msg = "blocked until $wake_ms ms ($err)"
-            store.transition(task_id, .Blocked, "all_providers_blocked", "{\"blocked_until_ms\":$wake_ms}", wake_msg, now_ms())?
-            return RunSummary { exit_code: EXIT_BLOCKED, task_id: task_id, status: "blocked", message: wake_msg }
+            return transition_blocked(mut store, task_id, wake_ms, err)?
         },
         .Exhausted { err, timed_out } => {
             let reason = if timed_out { "planner timed out: $err" } else { "planner failed: $err" }
@@ -510,7 +580,7 @@ pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host }
 
     if store.is_cancel_requested(task_id)? {
         store.transition(task_id, .Cancelled, "cancelled", "{}", "cancelled by user", now_ms())?
-        return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "cancelled", message: "task $task_id cancelled\nworktree: $worktree\nartifacts: $artifacts_dir" }
+        return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "cancelled", message: "task $task_id cancelled\nworktree: $worktree\nartifacts: $artifacts_dir" }
     }
 
     // Stage 2: Read-only explorers (sequential, kernel-enforced --ro-bind worktree).
@@ -521,24 +591,22 @@ pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host }
         for ei in 0..explorers.len() {
             if store.is_cancel_requested(task_id)? {
                 store.transition(task_id, .Cancelled, "cancelled", "{}", "cancelled by user", now_ms())?
-                return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "cancelled", message: "task $task_id cancelled\nworktree: $worktree\nartifacts: $artifacts_dir" }
+                return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "cancelled", message: "task $task_id cancelled\nworktree: $worktree\nartifacts: $artifacts_dir" }
             }
             let sub_prompt = format_subtask_prompt(prompt, explorers[ei], true)
             let exp_full = compose_prompt(sub_prompt, memory_block, docs_block, "")
             let phase = "explorer-${ei + 1}"
             match run_worker_with_fallback(
                 mut store, db_path, task_id, 0, .Explorer, phase, worktree, artifacts_dir,
-                zero_cfg, factory.workers, exp_full, "", "", "", mut providers_used,
+                zero_cfg, wenv, factory.workers, exp_full, "", "", "", mut providers_used,
             )? {
                 .Cancelled { provider, res } => {
                     record_cmd_event(mut store, task_id, "worker_cancelled", "$provider ($phase)", res)?
                     store.transition(task_id, .Cancelled, "cancelled", "{}", "cancelled by user", now_ms())?
-                    return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "cancelled", message: "task $task_id cancelled\nworktree: $worktree\nartifacts: $artifacts_dir" }
+                    return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "cancelled", message: "task $task_id cancelled\nworktree: $worktree\nartifacts: $artifacts_dir" }
                 },
                 .Blocked { wake_ms, err } => {
-                    let wake_msg = "blocked until $wake_ms ms ($err)"
-                    store.transition(task_id, .Blocked, "all_providers_blocked", "{\"blocked_until_ms\":$wake_ms}", wake_msg, now_ms())?
-                    return RunSummary { exit_code: EXIT_BLOCKED, task_id: task_id, status: "blocked", message: wake_msg }
+                    return transition_blocked(mut store, task_id, wake_ms, err)?
                 },
                 .Exhausted { err, .. } => {
                     store.append_event(task_id, "explorer_result", "{\"index\":${ei + 1},\"ok\":false,\"error\":${json_escape(err)}}", now_ms())?
@@ -571,7 +639,7 @@ pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host }
     loop {
         if store.is_cancel_requested(task_id)? {
             store.transition(task_id, .Cancelled, "cancelled", "{}", "cancelled by user", now_ms())?
-            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "cancelled", message: "task cancelled" }
+            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "cancelled", message: "task cancelled" }
         }
         if now_ms() >= task_deadline_ms {
             let msg = "task exceeded wall limit (${zero_cfg.task_timeout_sec}s)"
@@ -584,7 +652,7 @@ pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host }
             let lesson = write_retro_and_lesson(mut store, repo_realpath, rhash, zero_cfg.data_dir, artifacts_dir, task_id, "failed", repo_name, attempt, "", msg, ds)?
             let _ = save_etch_postflight(etch_client, repo_realpath, repo_name, task_id, "failed", base_commit, prompt, attempt, providers_used, "", ds, worktree, lesson)
             store.transition(task_id, .Failed, "task_timeout", "{}", msg, now_ms())?
-            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "failed", message: msg }
+            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "failed", message: msg }
         }
 
         if cur_state != .Running {
@@ -598,7 +666,7 @@ pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host }
         for ii in 0..implementers.len() {
             if store.is_cancel_requested(task_id)? {
                 store.transition(task_id, .Cancelled, "cancelled", "{}", "cancelled by user", now_ms())?
-                return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "cancelled", message: "task $task_id cancelled\nworktree: $worktree\nartifacts: $artifacts_dir" }
+                return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "cancelled", message: "task $task_id cancelled\nworktree: $worktree\nartifacts: $artifacts_dir" }
             }
             let sub_prompt = format_subtask_prompt(prompt, implementers[ii], false)
             let full_impl_prompt = compose_prompt(sub_prompt, memory_block, docs_and_reports, failure_block)
@@ -610,17 +678,15 @@ pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host }
             }
             match run_worker_with_fallback(
                 mut store, db_path, task_id, attempt, .Implementer, phase, worktree, artifacts_dir,
-                zero_cfg, factory.workers, full_impl_prompt, retry_only, last_provider, last_session_id, mut providers_used,
+                zero_cfg, wenv, factory.workers, full_impl_prompt, retry_only, last_provider, last_session_id, mut providers_used,
             )? {
                 .Cancelled { provider, res } => {
                     record_cmd_event(mut store, task_id, "worker_cancelled", "$provider ($phase)", res)?
                     store.transition(task_id, .Cancelled, "cancelled", "{}", "cancelled by user", now_ms())?
-                    return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "cancelled", message: "task $task_id cancelled\nworktree: $worktree\nartifacts: $artifacts_dir" }
+                    return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "cancelled", message: "task $task_id cancelled\nworktree: $worktree\nartifacts: $artifacts_dir" }
                 },
                 .Blocked { wake_ms, err } => {
-                    let wake_msg = "blocked until $wake_ms ms ($err)"
-                    store.transition(task_id, .Blocked, "all_providers_blocked", "{\"blocked_until_ms\":$wake_ms}", wake_msg, now_ms())?
-                    return RunSummary { exit_code: EXIT_BLOCKED, task_id: task_id, status: "blocked", message: wake_msg }
+                    return transition_blocked(mut store, task_id, wake_ms, err)?
                 },
                 .Exhausted { err, .. } => {
                     all_impls_ok = false
@@ -646,12 +712,12 @@ pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host }
             let lesson = write_retro_and_lesson(mut store, repo_realpath, rhash, zero_cfg.data_dir, artifacts_dir, task_id, "failed", repo_name, attempt, "", last_worker_err, ds)?
             let _ = save_etch_postflight(etch_client, repo_realpath, repo_name, task_id, "failed", base_commit, prompt, attempt, providers_used, "", ds, worktree, lesson)
             store.transition(task_id, .Failed, "workers_failed", "{\"error\":${json_escape(last_worker_err)}}", last_worker_err, now_ms())?
-            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "failed", message: "all workers failed: $last_worker_err\nartifacts: $artifacts_dir" }
+            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "failed", message: "all workers failed: $last_worker_err\nartifacts: $artifacts_dir" }
         }
 
         if store.is_cancel_requested(task_id)? {
             store.transition(task_id, .Cancelled, "cancelled", "{}", "cancelled by user", now_ms())?
-            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "cancelled", message: "task cancelled" }
+            return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "cancelled", message: "task cancelled" }
         }
 
         store.transition(task_id, .Verifying, "verify_start", "{\"attempt\":$attempt}", "", now_ms())?
@@ -663,11 +729,11 @@ pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host }
             let lesson = write_retro_and_lesson(mut store, repo_realpath, rhash, zero_cfg.data_dir, artifacts_dir, task_id, "review_ready", repo_name, attempt, "", "", ds)?
             if save_etch_postflight(etch_client, repo_realpath, repo_name, task_id, "review_ready", base_commit, prompt, attempt, providers_used, "", ds, worktree, lesson) is .Some(e_err) {
                 store.transition(task_id, .Failed, "etch_error", "{\"error\":${json_escape(e_err)}}", e_err, now_ms())?
-                return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "failed", message: "etch post-flight save failed: $e_err\nartifacts: $artifacts_dir" }
+                return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "failed", message: "etch post-flight save failed: $e_err\nartifacts: $artifacts_dir" }
             }
             store.transition(task_id, .ReviewReady, "gate_passed", "{\"attempt\":$attempt}", "", now_ms())?
             let msg = "task: $task_id\nstatus: review_ready\nworktree: $worktree\nbranch: $branch\nartifacts: $artifacts_dir\ndiffstat:\n${if ds.is_empty() { "(no changes)" } else { ds }}"
-            return RunSummary { exit_code: EXIT_OK, task_id: task_id, status: "review_ready", message: msg }
+            return RunSummary { exit_code: EXIT_OK, task_id: task_id.clone(), status: "review_ready", message: msg }
         }
 
         if attempt < factory.max_attempts {
@@ -685,18 +751,25 @@ pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host }
         let err_summary = "verification step '$fail_name' failed after $attempt attempt(s)"
         store.transition(task_id, .Failed, "gate_failed", "{\"step\":${json_escape(fail_name)},\"attempt\":$attempt}", err_summary, now_ms())?
         let msg = "task: $task_id\nstatus: failed\nfailed_step: $fail_name\nworktree: $worktree\nbranch: $branch\nartifacts: $artifacts_dir\ndiffstat:\n${if ds.is_empty() { "(no changes)" } else { ds }}"
-        return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "failed", message: msg }
+        return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "failed", message: msg }
     }
-    RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: state_name(cur_state), message: "unexpected loop exit" }
+    RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: state_name(cur_state), message: "unexpected loop exit" }
 }
 
-pub fn approve_task(task_id: str) -> str needs { std.sys.Host } fails { ZeroError } {
+pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { ZeroError } {
     let zero_cfg = load_zero_config()?
+    let wenv = capture_worker_env()?
     let lock = acquire_instance_lock(zero_cfg.data_dir)?
     defer lock.release()
-    let store = Store.open(std.path.join(zero_cfg.data_dir, "zero.db"))?
+    let db_path = std.path.join(zero_cfg.data_dir, "zero.db")
+    let store = Store.open(db_path)?
     defer store.close()
+    boot_recover(mut store)?
+    let sub = submit_task_unlocked(mut store, zero_cfg, repo_arg, prompt)?
+    execute_queued_task(mut store, db_path, zero_cfg, wenv, sub.task_id)?
+}
 
+pub fn approve_task_unlocked(mut store: Store, task_id: str) -> str needs { std.sys.Host } fails { ZeroError } {
     let .Some(task) = store.get_task(task_id)? else {
         fail env_err("task not found: $task_id")
     }
@@ -724,13 +797,16 @@ pub fn approve_task(task_id: str) -> str needs { std.sys.Host } fails { ZeroErro
     "approved $task_id -> merge $merge_sha\n"
 }
 
-pub fn reject_task(task_id: str, cleanup: bool) -> str needs { std.sys.Host } fails { ZeroError } {
+pub fn approve_task(task_id: str) -> str needs { std.sys.Host } fails { ZeroError } {
     let zero_cfg = load_zero_config()?
     let lock = acquire_instance_lock(zero_cfg.data_dir)?
     defer lock.release()
     let store = Store.open(std.path.join(zero_cfg.data_dir, "zero.db"))?
     defer store.close()
+    approve_task_unlocked(mut store, task_id)?
+}
 
+pub fn reject_task_unlocked(mut store: Store, task_id: str, cleanup: bool) -> str needs { std.sys.Host } fails { ZeroError } {
     let .Some(task) = store.get_task(task_id)? else {
         fail env_err("task not found: $task_id")
     }
@@ -745,11 +821,16 @@ pub fn reject_task(task_id: str, cleanup: bool) -> str needs { std.sys.Host } fa
     "rejected $task_id${if cleanup { " (branch deleted)" } else { " (branch kept: ${task.branch})" }}\n"
 }
 
-pub fn cancel_task(task_id: str) -> str needs { std.sys.Host } fails { ZeroError } {
+pub fn reject_task(task_id: str, cleanup: bool) -> str needs { std.sys.Host } fails { ZeroError } {
     let zero_cfg = load_zero_config()?
+    let lock = acquire_instance_lock(zero_cfg.data_dir)?
+    defer lock.release()
     let store = Store.open(std.path.join(zero_cfg.data_dir, "zero.db"))?
     defer store.close()
+    reject_task_unlocked(mut store, task_id, cleanup)?
+}
 
+pub fn cancel_task_unlocked(mut store: Store, task_id: str) -> str needs { std.sys.Host } fails { ZeroError } {
     let .Some(task) = store.get_task(task_id)? else {
         fail env_err("task not found: $task_id")
     }
@@ -769,6 +850,13 @@ pub fn cancel_task(task_id: str) -> str needs { std.sys.Host } fails { ZeroError
         return "cancel requested for $task_id (signalled process group -${task.active_pid})\n"
     }
     "cancel requested for $task_id (current state: ${task.status})\n"
+}
+
+pub fn cancel_task(task_id: str) -> str needs { std.sys.Host } fails { ZeroError } {
+    let zero_cfg = load_zero_config()?
+    let store = Store.open(std.path.join(zero_cfg.data_dir, "zero.db"))?
+    defer store.close()
+    cancel_task_unlocked(mut store, task_id)?
 }
 
 pub fn show_status(task_id_opt: Option<str>) -> str needs { std.sys.Host } fails { ZeroError } {
@@ -818,14 +906,17 @@ pub fn show_list() -> str needs { std.sys.Host } fails { ZeroError } {
     show_list_inner(mut store)?
 }
 
-pub fn show_diff(task_id: str) -> str needs { std.sys.Host } fails { ZeroError } {
-    let zero_cfg = load_zero_config()?
-    let store = Store.open(std.path.join(zero_cfg.data_dir, "zero.db"))?
-    defer store.close()
+pub struct TaskLogs {
+    pub artifacts_dir: str,
+    pub latest_path: str,
+    pub tail: str,
+}
+
+pub fn diff_task_unlocked(mut store: Store, data_dir: str, task_id: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ZeroError } {
     let .Some(task) = store.get_task(task_id)? else {
         fail env_err("task not found: $task_id")
     }
-    let patch_path = std.path.join(task_artifacts_dir(zero_cfg.data_dir, task_id), "diff.patch")
+    let patch_path = std.path.join(task_artifacts_dir(data_dir, task_id), "diff.patch")
     if (std.sys.Fs.exists(patch_path) catch { std.sys.IoError { .. } => false }) {
         let text = std.sys.Fs.read_text(patch_path) catch {
             std.sys.IoError { path: p, .. } => fail fail_err("failed to read $p"),
@@ -839,15 +930,18 @@ pub fn show_diff(task_id: str) -> str needs { std.sys.Host } fails { ZeroError }
     fail env_err("no diff.patch or worktree found for task $task_id")
 }
 
-pub fn show_logs(task_id: str) -> str needs { std.sys.Host } fails { ZeroError } {
+pub fn show_diff(task_id: str) -> str needs { std.sys.Host } fails { ZeroError } {
     let zero_cfg = load_zero_config()?
     let store = Store.open(std.path.join(zero_cfg.data_dir, "zero.db"))?
     defer store.close()
+    diff_task_unlocked(mut store, zero_cfg.data_dir, task_id)?
+}
+
+pub fn logs_task_unlocked(mut store: Store, data_dir: str, task_id: str) -> TaskLogs needs { std.sys.Fs } fails { ZeroError } {
     let .Some(_) = store.get_task(task_id)? else {
         fail env_err("task not found: $task_id")
     }
-    let adir = task_artifacts_dir(zero_cfg.data_dir, task_id)
-    let out = "artifacts: $adir\n"
+    let adir = task_artifacts_dir(data_dir, task_id)
     let entries = std.sys.Fs.list(adir) catch {
         e => fail fail_err("failed to list ${e.path}"),
     }
@@ -858,16 +952,32 @@ pub fn show_logs(task_id: str) -> str needs { std.sys.Host } fails { ZeroError }
         }
     }
     if latest_log.is_empty() {
-        out.push("(no worker or verify logs yet)\n")
-        return out
+        return TaskLogs { artifacts_dir: adir, latest_path: "", tail: "" }
     }
     let log_path = std.path.join(adir, latest_log)
     let content = std.sys.Fs.read_text(log_path) catch {
         std.sys.IoError { path: p, .. } => fail fail_err("failed to read $p"),
         Malformed { .. } => fail fail_err("$log_path is not valid UTF-8"),
     }
-    out.push("latest: $log_path\n---\n")
-    out.push(tail_bytes_utf8(content, 4096))
+    TaskLogs {
+        artifacts_dir: adir,
+        latest_path: log_path,
+        tail: tail_bytes_utf8(content, 4096),
+    }
+}
+
+pub fn show_logs(task_id: str) -> str needs { std.sys.Host } fails { ZeroError } {
+    let zero_cfg = load_zero_config()?
+    let store = Store.open(std.path.join(zero_cfg.data_dir, "zero.db"))?
+    defer store.close()
+    let info = logs_task_unlocked(mut store, zero_cfg.data_dir, task_id)?
+    let out = "artifacts: ${info.artifacts_dir}\n"
+    if info.latest_path.is_empty() {
+        out.push("(no worker or verify logs yet)\n")
+        return out
+    }
+    out.push("latest: ${info.latest_path}\n---\n")
+    out.push(info.tail)
     if !out.ends_with("\n") {
         out.push("\n")
     }
