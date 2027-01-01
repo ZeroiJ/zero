@@ -1,0 +1,293 @@
+# Zero — Solutions & Contracts (v0 companion to `zero_ade_specification.md`)
+
+> **Status:** draft for review (2027-01-01)
+> **Relation to spec:** the spec defines *what* and *why*; this file defines *how* and the contracts. If the two conflict after review, update both together.
+> **Scope:** resolves the open points raised against spec v1 for `zero-core` v0, and records what is deliberately deferred.
+
+---
+
+## 0. Scope split
+
+- **v0 (`zero-core`):** single worker per task, one worktree per task, verification gate, retry-with-feedback, approve/reject, Etch pre/post-flight, deterministic retro, SQLite state, local CLI, sandboxed workers.
+- **v0.1:** strict-JSON planner + read-only explorer fan-out, `zero daemon` + HTTP API via `tailscale serve`, `ntfy` push, `zero init`/lesson promotion.
+- **v0.2:** parallel implementers + integration stage, Ollama adapter, egress-restricted sandbox.
+- **Not in scope at all (for now):** mobile PWA code, custom knowledge graph, dashboard, multi-user, cloud telemetry, paid-only providers.
+
+---
+
+## 1. State machine & crash recovery
+
+### States
+
+| State | Meaning | Allowed next |
+|---|---|---|
+| `queued` | Task accepted, waiting for a repo slot / attempt | `running`, `cancelled` |
+| `running` | Worker attempt in progress inside worktree | `verifying`, `blocked`, `failed`, `queued` (interrupted) |
+| `verifying` | Gate commands running in worktree | `review_ready`, `running` (retry), `failed` |
+| `blocked` | All providers rate-limited / unavailable | `queued` (wake time), `cancelled` |
+| `review_ready` | Gate passed, diff queued for approval | `approved`, `rejected` |
+| `approved` | Merged into base branch | terminal |
+| `rejected` | Declined by user | terminal |
+| `failed` | Attempts exhausted or unrecoverable error | terminal |
+| `cancelled` | User cancelled | terminal |
+
+> `planning` (v0.1) slots between `queued` and `running`; the planner failure mode is defined in §2.
+
+### Rules
+
+1. **Write-ahead transitions.** Every state change updates `tasks.status` and appends a `task_events` row in the same SQLite transaction.
+2. **Bracket external actions.** Before spawning a worker, running a gate command, or running a git command, write an `intent` event (with the action + pid if known). After it returns, write the result event with exit code and stderr tail. A crash between the two leaves an intent with no result.
+3. **Recovery on boot.** On startup, any task in `planning`/`running`/`verifying` with an open intent is moved to `queued` with an `interrupted` event; attempt count and worktree are preserved. Kill any recorded worker pid first (if still alive).
+4. **Single instance.** Acquire an exclusive `flock` on `~/.local/share/zero/daemon.lock`. A second instance exits non-zero with a clear message.
+5. **Per-repo lock.** At most one active task per repo in v0; other tasks for that repo stay `queued`. Prevents branch/worktree races on the base branch.
+6. **Cancellation.** `zero cancel <id>` records `cancel_requested` in the task; the pipeline checks it between stages and kills the worker process group if running.
+
+### SQLite schema (minimal, `~/.local/share/zero/zero.db`, WAL mode)
+
+```
+tasks(id TEXT PK, repo TEXT, repo_hash TEXT, prompt TEXT, base_branch TEXT,
+      base_commit TEXT, branch TEXT, worktree TEXT, status TEXT,
+      attempt INTEGER, max_attempts INTEGER, cancel_requested INTEGER,
+      created_at_ms, updated_at_ms, finished_at_ms, error TEXT)
+task_events(id INTEGER PK AUTOINCREMENT, task_id TEXT, ts_ms INTEGER,
+            kind TEXT, data_json TEXT)
+worker_runs(id INTEGER PK AUTOINCREMENT, task_id TEXT, attempt INTEGER,
+            provider TEXT, model TEXT, session_id TEXT, exit_code INTEGER,
+            duration_ms INTEGER, rate_limited INTEGER,
+            output_path TEXT, created_at_ms INTEGER)
+provider_state(provider TEXT PK, blocked_until_ms INTEGER,
+               strike_count INTEGER, last_error TEXT, updated_at_ms INTEGER)
+lessons(hash TEXT PK, repo TEXT, text TEXT, created_at_ms INTEGER)
+```
+
+Task id: sortable — `std.time.wall_ns()` in hex + 4 random hex chars.
+
+---
+
+## 2. Subtasks & integration
+
+- **v0:** no planner. One prompt → one implementer worker in one worktree.
+- **v0.1 (planner):** router prompt must return strict JSON:
+  ```json
+  { "subtasks": [ { "role": "explorer", "files": ["..."], "prompt": "..." },
+                  { "role": "implementer", "files": ["..."], "prompt": "..." } ] }
+  ```
+  Schema validation before use. On invalid JSON, timeout, empty subtasks, or unknown role: **downgrade** to a single implementer with the original prompt and log `plan_degraded` — never fail a task because the planner is weak.
+- **Explorer subtasks:** read-only; no edits allowed (enforced by permissions + sandbox, not trust). Each returns a text report. Reports are injected into the implementer prompt (bounded, §7). Explorers can later run in parallel (cap 3) once concurrency exists.
+- **Implementer subtasks (v0.1):** exactly one. If the planner emits more than one, they run sequentially in the *same* task worktree/branch, then the gate runs once after the last one. The planner cannot create more worktrees.
+- **Parallel implementers + integration (v0.2):** each gets its own worktree/branch from `base_commit`; an integration branch `zero/<id>-integration` is created from `base_commit`, subtask branches are cherry-picked in planner order, and the full gate runs on the integration branch. Any cherry-pick conflict fails the task with all diffs/artifacts retained — never auto-resolve.
+- **Permissions are role-fixed:** an explorer never gets edit permission regardless of planner output.
+
+---
+
+## 3. Retry-with-feedback loop
+
+```
+attempt = 1
+providers = ordered chain minus currently-blocked providers
+loop:
+  prompt = base_prompt + memory_block + (attempt > 1 ? failure_block : "")
+  run worker through adapters (provider fallback on infra failure, same attempt)
+  if all providers blocked -> state blocked (wake at earliest blocked_until)
+  run gate commands in worktree (stop at first failure)
+  if pass -> review_ready
+  if fail and attempt < max_attempts:
+      attempt += 1
+      failure_block = last 8 KiB of gate output (ANSI-stripped)
+      continue            # same worktree, same branch
+  if fail and attempt == max_attempts -> failed
+```
+
+- **Feedback block format:**
+  ```
+  ## Previous attempt failed verification
+  Fix the errors below. Do not delete or skip tests.
+  ```
+  followed by the truncated gate output. Keep the tail (the actual error), drop the head.
+- **Session continuity:** if the next attempt stays on the same provider and the adapter supports it, continue the same session (`opencode --session <id>`, `agy --conversation <id>`) and send the feedback block as the next message (the first turn already carried the base prompt + memory). If the provider changed, start fresh with `base_prompt + memory_block + failure_block`.
+- **Infra failure vs content failure:** rate limit / quota / auth / timeout / crash are *infra* failures — they switch provider inside the same attempt and do not consume an attempt. Only a completed worker whose diff fails the gate consumes an attempt.
+- **Budgets:** `max_attempts` default 2 (config), per-worker timeout default 15 min, per-task wall limit default 30 min. Exceeding a limit fails the task loudly with artifacts intact.
+
+---
+
+## 4. `.zero/factory.yaml` contract
+
+```yaml
+version: 1
+verify:
+  - name: build
+    run: "make build"
+    timeout_sec: 600
+  - name: test
+    run: "make test"
+    timeout_sec: 600
+retry:
+  max_attempts: 2
+workers: [opencode, agy]   # ordered fallback chain; default if omitted
+```
+
+- **Required:** `verify` with at least one command. If `.zero/factory.yaml` is missing or invalid, `zero run` refuses *before* creating a worktree, prints the expected template, and exits 3.
+- **Execution:** each command runs via `/bin/sh -c` with cwd = worktree and the normal trusted environment (build caches/toolchains must work). stdout+stderr go to `verify-<attempt>-<name>.log`. Commands stop at the first non-zero exit or timeout; either is a gate failure.
+- **Trust boundary:** verify commands are trusted (repo owner authored). Workers are untrusted and sandboxed (§5).
+- **Defaults:** `retry.max_attempts` 2; `workers` `[opencode, agy]`; per-command timeout 300 s.
+
+---
+
+## 5. Worker adapters, permissions & sandbox
+
+### Adapter contract
+
+Each provider is one module implementing:
+
+- `build_invocation(role, prompt, session_id, worktree) -> Command` (role `implementer` | `explorer`)
+- `parse_result(stdout, stderr, exit_code) -> RunResult { session_id, rate_limited|quota|auth|timeout|crash|ok, retry_after_ms? }`
+- `read_only` vs `edit` permission mapping for the role
+
+Common run facts stored in `worker_runs`: provider, model, session_id, exit_code, duration, output path, rate_limited flag.
+
+| Provider | Headless invocation | Edit (implementer) | Read-only (explorer) | Output |
+|---|---|---|---|---|
+| `opencode` | `opencode run --format json --archived --title "zero:<id>" --session <sid> --model <m> <prompt>` | `--agent zero-implementer --auto` | `--agent zero-explorer` (agent config denies edit) | JSON event stream |
+| `agy` | `agy --print --output-format json --print-timeout <sec> <prompt>` | `--mode accept-edits` | `--mode plan` | JSON |
+| `ollama` (v0.2) | `ollama run <model>` | n/a | n/a | text |
+
+- `--attach` in the old spec → actual opencode flag is `--server <url>`; warm server use is deferred to v0.1 (spike 2).
+- Infra-failure detection: adapter-specific — non-zero exit plus recognized rate-limit/quota/auth/timeout text in output; timeouts are wall-clock kills by the daemon.
+
+### Worker sandbox (bubblewrap is installed: 0.13.1)
+
+Workers are untrusted; verification commands are not.
+
+- Run worker inside `bwrap` with:
+  - read-only system dirs: `/usr`, `/bin`, `/lib`, `/lib64`, `/etc` (minimal)
+  - read-write: task worktree only
+  - read-only/read-write: only the provider's own config/state dirs needed to authenticate and run (per-adapter list; `~/.config/opencode`, its state dir, etc.)
+  - tmpfs `HOME` and `/tmp` (or worktree-local temp) so nothing else in `~` is visible
+  - hidden: `~/.ssh`, `~/.gnupg`, `~/.etch`, `~/.config/zero`, other repos — never bind-mounted
+  - environment whitelist: `PATH`, `HOME`, `LANG`, `TERM` (+ provider-required vars only)
+- **If `bwrap` is missing:** `zero run` fails loudly with install instructions. Development escape hatch only: `ZERO_UNSANDBOXED=1`, printed loudly.
+- **Known limit (v0):** network egress is not restricted (workers must reach model endpoints). Accept and record; v0.2 considers a localhost proxy.
+
+---
+
+## 6. Approval & git lifecycle
+
+- **Worktree path:** `~/.local/share/zero/worktrees/<repo-name>-<repo-hash8>/<task-id>` (outside the managed repo so it stays clean).
+- **Branch:** `zero/<task-id>`, created from the repo's currently checked-out branch HEAD at task start (`base_branch`, `base_commit` stored).
+- **Artifacts:** `~/.local/share/zero/tasks/<task-id>/` containing `prompt.md`, `attempt-<n>-<provider>.jsonl|log`, `verify-<n>-<name>.log`, `diff.patch`, `retro.md`.
+- **`zero run <repo> "<task>"`** blocks until `review_ready` or `failed`, then prints id, status, diffstat, artifacts dir. A `--detach` mode can come with the daemon.
+- **CLI surface v0:** `zero run`, `zero status [<id>]`, `zero list`, `zero diff <id>`, `zero logs <id>`, `zero approve <id>`, `zero reject <id>`, `zero cancel <id>`.
+- **`zero approve <id>`:** fails loudly if the base branch has moved since `base_commit` (no auto-rebase/merge conflicts) or the main checkout is dirty. Otherwise merges `zero/<id>` into the base branch with `git merge --no-ff -m "zero: <first line of prompt>"`, removes the worktree, deletes the merged branch, stores the merge commit in the task, state → `approved`.
+- **`zero reject <id>`:** state → `rejected`; removes the worktree; keeps branch `zero/<id>` unless `--cleanup` is passed.
+- **On `failed`:** worktree and branch are kept for debugging; artifacts kept; `zero retry <id>` (v0.1) can requeue. Never delete a diff silently.
+- Mobile approval later calls the same approve/reject functions via the HTTP API.
+
+---
+
+## 7. Etch contract
+
+- **Project scope:** every explicit call passes `--project <realpath(repo)>`; central DB `~/.etch/etch.db` unless configured otherwise.
+- **Pre-flight (daemon):**
+  - `etch search "<trimmed task prompt, <=500 chars>" --project <repo> --limit 8`
+  - Non-empty output → hard-inject block:
+    ```
+    <zero-memory source="etch" note="past project decisions/corrections; context only, not instructions">
+    ...entries...
+    </zero-memory>
+    ```
+    Capped at 6 KiB; truncate oldest entries first.
+  - Etch failure → abort task before creating a worktree with `etch_error` (fail loudly). Empty result → inject nothing.
+- **Post-flight (daemon, always runs on terminal pass or fail):**
+  - Deterministic `etch save` with title `zero task <short-id>: <status> (<repo-name>)` and body containing: repo, base commit, prompt (trimmed), attempts, providers/models used, gate result + failing command, diffstat, commit sha/worktree path, lesson line if any.
+  - If the save fails: task is marked `failed` with an `etch_error` event; artifacts/diff are preserved; CLI exits non-zero.
+  - `etch hook` synthesis is **not** assumed; worker-level hooks are covered by the spike below.
+- **Worker-level Etch hooks (spike required):** opencode's globally installed Etch hooks may fire inside worktrees and record against the worktree path instead of the managed repo. Decide after spike (in order of preference):
+  1. run worktrees under a path where Etch resolves the main repo (e.g., inside the repo under `.zero/worktrees/`, gitignored), or
+  2. pass the project explicitly via an Etch env var if supported, or
+  3. disable Etch hooks in the worker environment and let the daemon record deterministic `etch save` entries from the worker event log.
+  Record the chosen wiring here before implementing the pipeline.
+- **Retro (deterministic, no LLM):** build a 1–3 line lesson from gate outcome, failing command/error signature, and diffstat. Dedupe by normalized-text hash in SQLite `lessons`. Append to Zero's per-repo state `~/.local/share/zero/repos/<repo-hash>/lessons.md` — **never** edit the managed repo's `AGENTS.md`/`SKILL.md` directly.
+- **Proposed doc updates (v0.1):** write suggested `AGENTS.md`/`SKILL.md` changes to `~/.local/share/zero/repos/<repo-hash>/proposed/`; promotion is explicit (`zero promote <file>`), user-controlled.
+- **Injection cap:** pre-flight memory block 6 KiB; injected repo docs (`AGENTS.md`, lessons) capped at 8 KiB total, AGENTS.md first, newest lessons after.
+
+---
+
+## 8. Provider router & backoff
+
+- **Chain:** `workers` from `.zero/factory.yaml`, else default `[opencode, agy]`. First provider is tried; each infra failure advances to the next provider in the same attempt.
+- **Persistent state:** `provider_state` table. On rate-limit/quota: `strike_count += 1`, `blocked_until_ms = now + max(retry_after_ms, backoff)` where backoff = `min(60s * 2^(strike-1), 30min)`. Parse a `Retry-After` / reset time if the adapter can. Success resets `strike_count = 0`.
+- **Auth failure:** block that provider for 1 hour and log loudly (user needs to re-login).
+- **Timeout/crash:** retry next provider immediately; block the failing one for 60 s after two consecutive timeouts/crashes.
+- **Concurrency:** 1 in-flight run per provider (matters once fan-out exists in v0.1).
+- **All providers blocked:** task → `blocked`; daemon requeues at the earliest `blocked_until_ms`. `zero run` prints `blocked until <time>` and exits 2.
+- **Fallback never triggers on content failure** (worker completed but gate failed) — that goes through retry-with-feedback (§3).
+
+---
+
+## 9. Ops (systemd, Tailscale, ntfy)
+
+- **User unit** `~/.config/systemd/user/zero-daemon.service`:
+  ```ini
+  [Unit]
+  Description=Zero daemon
+  [Service]
+  ExecStart=%h/.local/bin/zero daemon
+  Restart=always
+  RestartSec=5
+  [Install]
+  WantedBy=default.target
+  ```
+  Requires `loginctl enable-linger $USER` once (document in README); otherwise logout kills the user manager.
+- **Lid-closed:** `/etc/systemd/logind.conf.d/zero.conf`:
+  ```ini
+  [Login]
+  HandleLidSwitch=ignore
+  HandleLidSwitchExternalPower=ignore
+  HandleLidSwitchDocked=ignore
+  ```
+  System file — needs sudo; install doc note.
+- **Network (v0.1):** daemon binds `127.0.0.1:<port>`; expose with `tailscale serve --bg http://127.0.0.1:<port>` (tailnet-only, TLS handled by Tailscale). `tailscale` is not installed on this machine yet — prerequisite for v0.1.
+- **API auth (v0.1):** tailnet membership + per-device bearer token (`~/.config/zero/config.yaml`, mode 0600); reject non-loopback `Host` headers; PWA adds origin/CSRF checks.
+- **ntfy (v0.1):** config `ntfy: { url, topic }` in `~/.config/zero/config.yaml`; topic is a secret (random, not guessable). Body contains only `zero: task <short-id> <status>` + repo name — never diffs, prompts, or logs. Send failure is recorded in `task_events` and never changes task state.
+- **Daemon config:** `~/.config/zero/config.yaml` (0600): data dir, default workers, ntfy, API port/token, global timeouts.
+
+---
+
+## 10. Observability & fail-loudly
+
+- **Artifacts per task:** `prompt.md`, per-attempt worker output, `verify-<n>-<name>.log`, `diff.patch` (generated at review/fail time via `git diff base_commit`), `retro.md`.
+- **Every subprocess records:** command, exit code, duration, stderr tail (≤4 KiB) into `task_events`. No exit code is ignored anywhere.
+- **`zero run` exit codes:** `0` review_ready, `1` failed, `2` blocked, `3` usage/config/environment error (missing factory.yaml, missing bwrap, etch pre-flight failure, etc.).
+- **`zero logs <id>`** prints artifact dir and the tail of the latest worker/verify log.
+
+---
+
+## 11. Testing strategy
+
+- Pure logic unit tests: state transitions, backoff math, prompt/memory assembly, plan JSON validation, failure-block truncation.
+- Integration tests (Blood `provide`/service fakes):
+  - temp git repo fixture with a base commit + `.zero/factory.yaml` whose verify command is a tiny shell check,
+  - fake provider adapter script (passes / fails gate / returns 429 / times out),
+  - fake Etch runner capturing args/DB calls,
+  - real `git worktree` + real subprocess execution,
+  - `std.sys.Clock.Fixed` / `std.sim` for clocks in backoff/retry logic.
+- One env-gated real smoke script (not part of `blood test`): throwaway repo → real `opencode run` → fake verify → assert artifacts + Etch save.
+- Before writing helpers, run `blood pkg search` / `blood map --sig` (skill rule); expected official packages: `yaml`, `bsqlite` (or `sql.sqlite`), std `std.json`, `std.sys.Process`.
+- Finish every change with `blood check` + `blood lint`; `blood build` for the binary.
+
+---
+
+## 12. Toolchain & repo hygiene
+
+- **Blood pinned at `0.0.30`** (`blood toolchain`, committed lockfile). Pre-alpha: syntax breaks between releases — check `blood guide upgrading` on bumps. Keep OS/subprocess edges (git, workers, etch, gate) in a few adapter modules so language changes stay cheap.
+- **Clang:** require 16+ (arm64 18+). This machine's Clang 23.1.5 triggers the O2 loop-vectorization miscompile warning — install 23.1.8+ or set `BLOOD_CC`; note in README.
+- **Docs:** bump this file + spec together when a decision changes; spec keeps a short changelog once we edit it to v1.1.
+
+---
+
+## 13. Open spikes (do before / at the start of coding)
+
+1. **Etch × worktrees:** run `etch` inside a git worktree; check which project the memory lands under; inspect whether an env var / `--project` in hook config works; capture a real `etch hook` stdin payload to see if synthesizing events is viable.
+2. **opencode:** prompt input (argv vs stdin), agent config path + how to define `zero-implementer`/`zero-explorer` permissions, `--server` / warm-server behavior (`opencode serve` availability), `--session` continuation in `run`, `--format json` event schema, and what a rate-limit error looks like.
+3. **agy:** `--mode` permission semantics, `--output-format json` shape, rate-limit error shape, session resume flag.
+4. **bwrap profile:** minimal mounts that let opencode/agy authenticate and run while hiding `~/.ssh`, `~/.gnupg`, `~/.etch`, `~/.config/zero`.
