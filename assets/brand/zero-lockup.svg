@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 420" width="1120" height="420">
+  <title>Zero — lockup</title>
+  <defs>
+    <linearGradient id="field" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#8A0220"/>
+      <stop offset="1" stop-color="#6E0219"/>
+    </linearGradient>
+    <clipPath id="counter">
+      <circle cx="256" cy="256" r="140"/>
+    </clipPath>
+    <clipPath id="ocounter">
+      <circle cx="984" cy="223" r="47"/>
+    </clipPath>
+  </defs>
+  <g transform="translate(20,50) scale(0.625)">
+    <rect width="512" height="512" rx="112" fill="url(#field)"/>
+    <circle cx="256" cy="256" r="140" fill="#0C0C0C"/>
+    <g clip-path="url(#counter)">
+      <line x1="256" y1="20" x2="256" y2="492" transform="rotate(24 256 256)" stroke="#FF1739" stroke-width="44"/>
+    </g>
+    <circle cx="256" cy="256" r="166" fill="none" stroke="#FFDDD4" stroke-width="52"/>
+  </g>
+  <text x="392" y="300" font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-weight="bold" font-size="280" fill="#FFDDD4">zer</text>
+  <g clip-path="url(#ocounter)">
+    <line x1="984" y1="110" x2="984" y2="336" transform="rotate(24 984 223)" stroke="#FF1739" stroke-width="22"/>
+  </g>
+  <circle cx="984" cy="223" r="62" fill="none" stroke="#FFDDD4" stroke-width="30"/>
+</svg>
