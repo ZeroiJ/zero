@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#090909">
+  <title>Onboarding — Zero</title>
+  <meta name="description" content="Optional web onboarding for Zero. The Zero CLI works locally without an account.">
+  <link rel="icon" type="image/svg+xml" href="/assets/zero-mark-ruby.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="/assets/zero-mark-ruby-32.png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="/">
+        <img src="/assets/zero-mark-ruby.svg" width="28" height="28" alt="">
+        <span>Zero</span>
+      </a>
+      <nav class="nav" aria-label="Primary">
+        <a href="/">Home</a>
+        <a href="https://github.com/ZeroiJ/zero/blob/main/docs/ONBOARDING.md">Docs</a>
+        <a href="https://github.com/ZeroiJ/zero">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="onboarding-main">
+    <div class="wrap wrap-narrow">
+      <section class="panel" id="panel-loading" aria-live="polite">
+        <h1>Onboarding</h1>
+        <p class="panel-sub">Checking your session...</p>
+      </section>
+
+      <section class="panel" id="panel-signed-out" hidden>
+        <h1>Sign in to continue</h1>
+        <p class="panel-sub">
+          Optional web onboarding uses GitHub OAuth with the <code>read:user</code> scope only. Zero never asks for repository access, and the CLI needs no account.
+        </p>
+        <div class="notice notice-error" id="auth-error" role="alert" hidden></div>
+        <div class="form-actions">
+          <a class="btn btn-ruby" href="/auth/github">Sign in with GitHub</a>
+          <a class="btn btn-secondary" href="/">Back to home</a>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-form" hidden>
+        <div class="identity-row">
+          <div class="identity-user">
+            <img class="avatar" id="user-avatar" alt="" width="40" height="40" hidden>
+            <div>
+              <div class="identity-login" id="user-login"></div>
+              <div class="field-hint">Signed in with GitHub</div>
+            </div>
+          </div>
+          <button class="btn btn-ghost" type="button" id="btn-sign-out">Sign out</button>
+        </div>
+
+        <h1>Tell us how you plan to use Zero</h1>
+        <p class="panel-sub">
+          All three questions are optional. Only these answers and your GitHub identity are stored; never repo contents, prompts, or task logs.
+        </p>
+
+        <form id="onboarding-form" novalidate>
+          <div class="field">
+            <label for="input-role">Role or use case</label>
+            <input id="input-role" name="role" type="text" maxlength="100" list="role-options" autocomplete="organization-title" placeholder="Solo builder, maintainer, systems engineer...">
+            <datalist id="role-options">
+              <option value="Solo builder"></option>
+              <option value="Open-source maintainer"></option>
+              <option value="Backend / systems engineer"></option>
+              <option value="Frontend / full-stack engineer"></option>
+              <option value="Evaluating agentic workflows"></option>
+            </datalist>
+            <p class="field-hint">Up to 100 characters.</p>
+          </div>
+
+          <div class="field">
+            <label for="input-goal">What are you looking for from Zero?</label>
+            <textarea id="input-goal" name="goal" maxlength="500" placeholder="Safer local code edits, repeatable verify gates, offline SQLite state..."></textarea>
+            <p class="field-hint"><span id="goal-count">0</span> / 500 characters.</p>
+          </div>
+
+          <div class="field">
+            <label for="input-source">How did you hear about Zero?</label>
+            <input id="input-source" name="source" type="text" maxlength="200" placeholder="GitHub, Blood community, a friend...">
+            <p class="field-hint">Up to 200 characters.</p>
+          </div>
+
+          <div class="form-actions">
+            <button class="btn btn-ruby" type="submit" id="btn-finish">Finish onboarding</button>
+            <button class="btn btn-secondary" type="button" id="btn-save">Save progress</button>
+          </div>
+          <div class="notice" id="form-notice" role="status" aria-live="polite" hidden></div>
+        </form>
+      </section>
+
+      <section class="panel" id="panel-done" hidden>
+        <div class="identity-row">
+          <div class="identity-user">
+            <img class="avatar" id="done-avatar" alt="" width="40" height="40" hidden>
+            <div>
+              <div class="identity-login" id="done-login"></div>
+              <div class="field-hint" id="done-timestamp">Onboarding complete</div>
+            </div>
+          </div>
+          <button class="btn btn-ghost" type="button" id="btn-sign-out-done">Sign out</button>
+        </div>
+
+        <h1>You are set</h1>
+        <p class="panel-sub">
+          Your answers are saved. The CLI itself stays fully local and needs no login.
+        </p>
+
+        <dl class="done-summary" id="done-summary"></dl>
+
+        <div class="form-actions">
+          <a class="btn btn-primary" href="/">Back to Zero</a>
+          <a class="btn btn-secondary" href="https://github.com/ZeroiJ/zero">Open GitHub repo</a>
+          <button class="btn btn-ghost" type="button" id="btn-edit">Edit answers</button>
+        </div>
+        <div class="notice" id="done-notice" role="status" aria-live="polite" hidden></div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div class="footer-links">
+        <a href="https://github.com/ZeroiJ/zero">GitHub</a>
+        <a href="https://github.com/ZeroiJ/zero/blob/main/docs/ONBOARDING.md">Docs</a>
+        <a href="https://github.com/ZeroiJ/zero/blob/main/LICENSE">MIT License</a>
+      </div>
+      <span>No telemetry. No third-party scripts.</span>
+    </div>
+  </footer>
+
+  <script src="/onboarding.js" defer></script>
+</body>
+</html>
