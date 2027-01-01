@@ -42,7 +42,10 @@ Key invariants worth remembering:
 | `src/etch.blood` | `etch search` pre-flight and `etch save` post-flight wrappers |
 | `src/adapters.blood` | `opencode` / `agy` invocations, JSON parsing, `bwrap` profile, Blood Browser mount |
 | `src/pipeline.blood` | The task loop: prompt composition, worker attempts, fallback, gate, feedback retry, retro/lesson, review lifecycle |
-| `tests/zero_tests.blood` | Unit + integration tests (temp dirs, fake worker/Etch binaries) |
+| `src/api.blood` | `zero daemon`, loop/unblock/recovery, authenticated loopback HTTP API (`pkg/http`) |
+| `src/client.blood` | Loopback HTTP client for CLI daemon routing (`run`/`--detach`, `approve`, `reject`, `cancel`) |
+| `ops/` | Reference `zero-daemon.service` and `logind-zero.conf` examples (not installed automatically) |
+| `tests/zero_tests.blood` | Unit + integration tests (temp dirs, fake worker/Etch binaries, `http.call_req`) |
 | `docs/zero_ade_specification.md` | Base spec: mission, pillars, constraints |
 | `docs/zero_ade_solutions.md` | v0 contracts + §13 spike findings; wins if it conflicts with spec |
 | `README.md` | Overview, quickstart, config, CLI, limits |

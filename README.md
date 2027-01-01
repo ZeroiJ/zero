@@ -8,7 +8,7 @@
 
 Zero takes a task for a git repository, runs a headless coding agent inside a sandboxed worktree, enforces the repository's verification gate, retries with feedback, and stops for a human `approve` or `reject`. State lives locally in SQLite; project memory lives in [Etch](https://tryetch.site). No cloud telemetry, no paid-only dependencies, no Chromium.
 
-> **Status:** `zero-core` v0 and v0.1a (planner + read-only explorer, CLI only) are complete and verified against fake providers inside `bwrap`, plus a live `opencode` (`opencode/deepseek-v4.1-flash-free`) smoke test for v0. `agy` requires `agy login` before it can act as a fallback.
+> **Status:** `zero-core` v0, v0.1a (planner + read-only explorer), and v0.1b (`zero daemon` + authenticated loopback HTTP API) are implemented and verified. Live `opencode` (`opencode/deepseek-v4.1-flash-free`) passed both the v0 smoke test and the v0.1a planner smoke test (`plan_ready`); `agy` requires `agy login` before it can act as a fallback.
 
 ## What v0 does
 
@@ -32,9 +32,10 @@ If all providers are rate-limited/unavailable the task becomes `blocked`; infra 
 
 | Included in v0 (`zero-core`) | Deferred |
 |---|---|
-| `planning` state + strict JSON planner (downgrades on bad output) | v0.1: `zero daemon` + HTTP API, `ntfy`, lesson promotion, browser evidence config |
+| `planning` state + strict JSON planner (downgrades on bad output) | v0.1: `ntfy`, `zero init`/lesson promotion, browser evidence config |
 | Sequential read-only explorer (`--ro-bind` worktree) + sequential implementers (single gate) | v0.2: parallel implementers, Ollama adapter, egress-restricted sandbox |
-| `opencode` → `agy` fallback with backoff | Later: mobile PWA, analytics/dashboard, multi-user |
+| `zero daemon` + authenticated loopback HTTP API + CLI daemon routing | Later: mobile PWA, analytics/dashboard, multi-user |
+| `opencode` → `agy` fallback with backoff | |
 | Verification gate + retry-with-feedback | |
 | Etch pre-flight injection + deterministic post-flight save + lessons | |
 | SQLite state, write-ahead events, crash recovery, single-instance lock | |
@@ -98,7 +99,13 @@ retry:
 workers: [opencode, agy]
 ```
 
-Optional user config `~/.config/zero/config.yaml` (mode `0600`):
+Optional user config `~/.config/zero/config.yaml` (mode `0600`; required `api.token` for `zero daemon`):
+
+```sh
+mkdir -p ~/.config/zero
+openssl rand -hex 32
+chmod 600 ~/.config/zero/config.yaml
+```
 
 ```yaml
 data_dir: /home/<user>/.local/share/zero
@@ -108,9 +115,46 @@ task_timeout_sec: 1800
 models:
   opencode: ""
   agy: ""
+api:
+  port: 7777
+  token: "<paste openssl rand -hex 32 output>"
 ```
 
-Environment overrides (development/tests): `ZERO_CONFIG`, `ZERO_DATA_DIR`, `ZERO_ETCH_BIN`, `ZERO_ETCH_DB`, `ZERO_OPENCODE_BIN`, `ZERO_AGY_BIN`, `ZERO_FAKE_WORKER_BIN`, `ZERO_BLOOD_BROWSER_BIN`, `ZERO_UNSANDBOXED=1` (loudly disables `bwrap`).
+Environment overrides (development/tests): `ZERO_CONFIG`, `ZERO_DATA_DIR`, `ZERO_API_PORT`, `ZERO_API_TOKEN`, `ZERO_ETCH_BIN`, `ZERO_ETCH_DB`, `ZERO_OPENCODE_BIN`, `ZERO_AGY_BIN`, `ZERO_FAKE_WORKER_BIN`, `ZERO_BLOOD_BROWSER_BIN`, `ZERO_UNSANDBOXED=1` (loudly disables `bwrap`).
+
+## Daemon & HTTP API (v0.1b)
+
+Start the foreground daemon (requires `api.token` or `ZERO_API_TOKEN`; exits `3` if missing):
+
+```sh
+zero daemon
+```
+
+When `zero daemon` is reachable on `http://127.0.0.1:<port>`, `zero run`, `zero run --detach`, `zero approve`, `zero reject`, and `zero cancel` automatically route through the API. When no daemon is running, synchronous local CLI behavior stays unchanged. `list`, `status`, `diff`, and `logs` read SQLite (WAL) / artifacts directly.
+
+The daemon binds **only `127.0.0.1`**, rejects non-loopback `Host` headers (`403`), caps request bodies at `64 KiB` (`413`), returns JSON only, and requires `Authorization: Bearer <token>` on every `/api/*` route (`401`, constant-time comparison).
+
+```sh
+TOKEN="<your token>"
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7777/api/health
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7777/api/tasks
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"repo":"/path/to/repo","prompt":"Fix the failing test"}' \
+  http://127.0.0.1:7777/api/tasks
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7777/api/tasks/<id>
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7777/api/tasks/<id>/diff
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7777/api/tasks/<id>/logs
+curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7777/api/tasks/<id>/approve
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"cleanup":false}' http://127.0.0.1:7777/api/tasks/<id>/reject
+curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7777/api/tasks/<id>/cancel
+```
+
+Expose over Tailscale (when installed; tailnet-only TLS):
+
+```sh
+tailscale serve --bg http://127.0.0.1:7777
+```
 
 ### Exit codes
 
@@ -157,13 +201,14 @@ tests/               Unit + integration tests (`blood test`)
 docs/                Spec, v0 contracts, onboarding
 assets/brand/        Official logo files and brand usage rules
 ui/analytics/        Design-only analytics dashboard prototype (sample data, not wired)
+ops/                 Reference systemd user unit and logind drop-in (not auto-installed)
 package.blood        Blood package manifest (entry point, deps, src root)
 package.lock         Locked official dependency versions
 ```
 
 ## Ops Reference (v0.1 Daemon Preparation)
 
-The persistent `zero daemon` subcommand is planned for v0.1. These notes are reference for running it under `systemd --user`:
+Reference unit and lid-closed drop-in live in [`ops/zero-daemon.service`](ops/zero-daemon.service) and [`ops/logind-zero.conf`](ops/logind-zero.conf) (not installed automatically).
 
 ```ini
 # ~/.config/systemd/user/zero-daemon.service

@@ -202,7 +202,9 @@ test "bwrap profile hides secrets and mounts blood-browser" {
     let inner = Vec.new<str>()
     inner.push("run")
     inner.push("--standalone")
-    let args = build_bwrap_args("opencode", "/usr/bin/opencode", inner, "/tmp/wt", "/home/testuser", "/tmp/agents", true)
+    let wenv = capture_worker_env()?
+    let bb = resolve_blood_browser_env(wenv)
+    let args = build_bwrap_args_env("opencode", "/usr/bin/opencode", inner, "/tmp/wt", "/home/testuser", "/tmp/agents", true, false, bb)
     let joined = std.text.join(args, " ")
     assert joined.contains("--clearenv")
     assert joined.contains("--tmpfs /home/testuser")
@@ -216,7 +218,7 @@ test "bwrap profile hides secrets and mounts blood-browser" {
     assert !joined.contains(".config/zero")
     assert !joined.contains("service.json")
     assert !joined.contains("plugins/etch.ts")
-    if resolve_blood_browser() is .Some(_) {
+    if resolve_blood_browser_env(wenv) is .Some(_) {
         assert joined.contains("/home/testuser/.local/bin/blood-browser")
     }
     }
@@ -409,9 +411,9 @@ test "explorer report injection is bounded and sandbox uses ro-bind" {
 
         let inner = Vec.new<str>()
         inner.push("run")
-        let ro_args = build_bwrap_args("opencode", "/usr/bin/opencode", inner, "/tmp/wt", "/home/testuser", "/tmp/agents", true, true)
+        let ro_args = build_bwrap_args_env("opencode", "/usr/bin/opencode", inner, "/tmp/wt", "/home/testuser", "/tmp/agents", true, true, .None)
         assert std.text.join(ro_args, " ").contains("--ro-bind /tmp/wt /tmp/wt")
-        let rw_args = build_bwrap_args("opencode", "/usr/bin/opencode", inner, "/tmp/wt", "/home/testuser", "/tmp/agents", true, false)
+        let rw_args = build_bwrap_args_env("opencode", "/usr/bin/opencode", inner, "/tmp/wt", "/home/testuser", "/tmp/agents", true, false, .None)
         assert std.text.join(rw_args, " ").contains("--bind /tmp/wt /tmp/wt")
     }
 }
@@ -430,6 +432,170 @@ test "boot recovery recovers planning state" {
             assert rec.len() == 1
             let .Some(t) = store.get_task("tp1")? else { assert false }
             assert t.status == "queued"
+        }
+    }
+}
+
+test "api config parsing, port validation, and missing token refusal" {
+    let yaml_cfg = """
+api:
+  port: 8899
+  token: "secret-tok-123"
+"""
+    let cfg = parse_zero_config(yaml_cfg, "/tmp/data")?
+    assert cfg.api_port == 8899
+    assert cfg.api_token.eq_str("secret-tok-123")
+    assert !cfg.api_token.eq_str("wrong-tok")
+    assert std.text.show(cfg.api_token) == "<REDACTED>"
+
+    let empty_cfg = parse_zero_config("", "/tmp/data")?
+    assert empty_cfg.api_port == DEFAULT_API_PORT
+    let missing_tok = try require_api_token(empty_cfg)
+    assert missing_tok.is_err()
+    if missing_tok is .Err(e) {
+        assert e.code == EXIT_ENV_ERROR
+        assert e.msg.contains("openssl rand -hex 32")
+        assert e.msg.contains("chmod 600")
+    }
+    assert (try parse_api_port_str("0")).is_err()
+    assert (try parse_api_port_str("70000")).is_err()
+    assert (try parse_api_port_str("abc")).is_err()
+    assert parse_api_port_str("7777")? == 7777
+}
+
+test "is_loopback_host enforces loopback only" {
+    assert is_loopback_host("127.0.0.1")
+    assert is_loopback_host("127.0.0.1:7777")
+    assert is_loopback_host("localhost")
+    assert is_loopback_host("LOCALHOST:8080")
+    assert is_loopback_host("[::1]")
+    assert is_loopback_host("[::1]:7777")
+    assert !is_loopback_host("")
+    assert !is_loopback_host("0.0.0.0:7777")
+    assert !is_loopback_host("evil.com")
+    assert !is_loopback_host("127.0.0.1.evil.com")
+    assert !is_loopback_host("192.168.1.5:7777")
+    assert !is_loopback_host("127.0.0.1:99999")
+}
+
+test "blocked requeue and next_runnable_queued respect per-repo lock" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let tmp = std.r#test.TempDir.with_prefix("zero-queue-")?
+            defer tmp.close_quiet()
+            let store = Store.open(std.path.join(tmp.path(), "zero.db"))?
+            defer store.close()
+            store.create_task("b1", "/r1", "aaaaaaaa", "blocked", "main", "s1", "zero/b1", "/wt/b1", 2, 1000)?
+            store.transition("b1", .Running, "run", "{}", "", 1010)?
+            store.set_blocked_until("b1", 5000, 1020)?
+            store.transition("b1", .Blocked, "rl", "{}", "429", 1020)?
+            assert store.earliest_blocked_wake()? == .Some(5000)
+            assert store.requeue_due_blocked(4999)? == 0
+            assert store.requeue_due_blocked(5000)? == 1
+            let .Some(b1) = store.get_task("b1")? else { assert false }
+            assert b1.status == "queued"
+
+            // Per-repo lock: q2 on /r1 waits while b1 runs; q3 on /r2 is eligible.
+            store.create_task("q2", "/r1", "aaaaaaaa", "second r1", "main", "s1", "zero/q2", "/wt/q2", 2, 2000)?
+            store.create_task("q3", "/r2", "bbbbbbbb", "first r2", "main", "s2", "zero/q3", "/wt/q3", 2, 2001)?
+            store.transition("b1", .Running, "run2", "{}", "", 2010)?
+            let .Some(next) = store.next_runnable_queued()? else { assert false }
+            assert next == "q3"
+        }
+    }
+}
+
+layer TestApiCtx(data_dir: str, token: std.Redacted<str>): ZeroApiCtx {
+    fn config() -> ZeroConfig {
+        ZeroConfig {
+            data_dir: data_dir.clone(),
+            default_workers: default_workers(),
+            worker_timeout_sec: 60,
+            task_timeout_sec: 120,
+            opencode_model: "",
+            agy_model: "",
+            api_port: 7777,
+            api_token: std.Redacted.new(token.expose().to_owned()),
+        }
+    }
+    fn notify_worker() {}
+}
+
+test "http api auth, host rejection, body cap, 404, validation, and conflicts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zero-api-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let data = std.path.join(root, "data")
+        let repo = std.path.join(root, "repo")
+        let bin = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".zero"))?
+        std.sys.Fs.make_dir_all(bin)?
+        sh_ok(repo, "git init -b main && git config user.email t@e && git config user.name test")?
+        std.sys.write_text(std.path.join(repo, "a.txt"), "hi\n")?
+        std.sys.write_text(std.path.join(repo, ".zero/factory.yaml"), """
+version: 1
+verify:
+  - name: check
+    run: "true"
+""")?
+        sh_ok(repo, "git add . && git commit -m init")?
+
+        let cfg_lim = http.Config { max_body: MAX_API_BODY_BYTES }
+        let tok = std.Redacted.new("test-secret-token")
+
+        provide { TestApiCtx(data, tok), ZeroApp } {
+            // 401 missing / wrong token
+            let r_noauth = http.call_req(http.TestReq.get("/api/health").host("127.0.0.1:7777"), cfg_lim)
+            assert r_noauth.status == 401
+            let r_badauth = http.call_req(http.TestReq.get("/api/health").host("127.0.0.1:7777").bearer("wrong"), cfg_lim)
+            assert r_badauth.status == 401
+            // 403 non-loopback Host
+            let r_host = http.call_req(http.TestReq.get("/api/health").host("evil.com").bearer("test-secret-token"), cfg_lim)
+            assert r_host.status == 403
+            // 200 health
+            let r_ok = http.call_req(http.TestReq.get("/api/health").host("127.0.0.1:7777").bearer("test-secret-token"), cfg_lim)
+            assert r_ok.status == 200
+            assert std.text.from_utf8_lossy(r_ok.body.view_of()).contains("\"ok\":true")
+            // 400 invalid body / missing fields
+            let r_badjson = http.call_req(http.TestReq.post("/api/tasks").host("127.0.0.1:7777").bearer("test-secret-token").body_json("not-json"), cfg_lim)
+            assert r_badjson.status == 400
+            let r_missing = http.call_req(http.TestReq.post("/api/tasks").host("127.0.0.1:7777").bearer("test-secret-token").body_json("{\"repo\":\"$repo\"}"), cfg_lim)
+            assert r_missing.status == 400
+            // 413 oversized body
+            let big = ""
+            for _ in 0..70000 {
+                big.push("a")
+            }
+            let r_big = http.call_req(http.TestReq.post("/api/tasks").host("127.0.0.1:7777").bearer("test-secret-token").body_json(big), cfg_lim)
+            assert r_big.status == 413
+            // 404 unknown task
+            let r_404 = http.call_req(http.TestReq.get("/api/tasks/nonexistent").host("127.0.0.1:7777").bearer("test-secret-token"), cfg_lim)
+            assert r_404.status == 404
+            let r_diff404 = http.call_req(http.TestReq.get("/api/tasks/nonexistent/diff").host("127.0.0.1:7777").bearer("test-secret-token"), cfg_lim)
+            assert r_diff404.status == 404
+            // Seed a queued task directly via Store so test doesn't depend on host etch DB, then check API routes + 409 conflicts.
+            let db_p = std.path.join(std.path.join(root, "data"), "zero.db")
+            let st = Store.open(db_p)?
+            let seed_res = try st.create_task("api1", repo, repo_hash8(repo), "demo", "main", "abc", "zero/api1", "/wt/api1", 2, 1000)
+            st.close()
+            seed_res?
+
+            let r_list = http.call_req(http.TestReq.get("/api/tasks").host("127.0.0.1:7777").bearer("test-secret-token"), cfg_lim)
+            assert r_list.status == 200
+            assert std.text.from_utf8_lossy(r_list.body.view_of()).contains("\"api1\"")
+            let r_get = http.call_req(http.TestReq.get("/api/tasks/api1").host("127.0.0.1:7777").bearer("test-secret-token"), cfg_lim)
+            assert r_get.status == 200
+            assert std.text.from_utf8_lossy(r_get.body.view_of()).contains("\"events\"")
+            let r_app_conflict = http.call_req(http.TestReq.post("/api/tasks/api1/approve").host("127.0.0.1:7777").bearer("test-secret-token"), cfg_lim)
+            assert r_app_conflict.status == 409
+            let r_rej_bad = http.call_req(http.TestReq.post("/api/tasks/api1/reject").host("127.0.0.1:7777").bearer("test-secret-token").body_json("{\"cleanup\":\"nope\"}"), cfg_lim)
+            assert r_rej_bad.status == 400
+            let r_cancel = http.call_req(http.TestReq.post("/api/tasks/api1/cancel").host("127.0.0.1:7777").bearer("test-secret-token"), cfg_lim)
+            assert r_cancel.status == 200
+            let r_cancel_again = http.call_req(http.TestReq.post("/api/tasks/api1/cancel").host("127.0.0.1:7777").bearer("test-secret-token"), cfg_lim)
+            assert r_cancel_again.status == 409
         }
     }
 }
