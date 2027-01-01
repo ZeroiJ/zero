@@ -1,0 +1,15 @@
+{
+  "name": "zero-accounts-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "node --test test/worker.test.js",
+    "db:migrate:local": "wrangler d1 migrations apply zero-accounts --local",
+    "db:migrate:remote": "wrangler d1 migrations apply zero-accounts --remote",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.177.0"
+  }
+}
