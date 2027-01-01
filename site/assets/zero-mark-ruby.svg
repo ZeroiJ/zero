@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Zero — mark (ruby ring on near-black)</title>
+  <defs>
+    <linearGradient id="ruby" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#FF7C83"/>
+      <stop offset="0.46" stop-color="#FF1739"/>
+      <stop offset="1" stop-color="#80031F"/>
+    </linearGradient>
+    <clipPath id="counter">
+      <circle cx="256" cy="256" r="140"/>
+    </clipPath>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="#090909"/>
+  <circle cx="256" cy="256" r="140" fill="#0C0C0C"/>
+  <g clip-path="url(#counter)">
+    <line x1="256" y1="20" x2="256" y2="492" transform="rotate(24 256 256)" stroke="#FFDDD4" stroke-width="44"/>
+  </g>
+  <circle cx="256" cy="256" r="166" fill="none" stroke="url(#ruby)" stroke-width="52"/>
+  <path d="M 105.6 185.9 A 166 166 0 0 1 173 112.2" fill="none" stroke="#FFDDD4" stroke-width="12" stroke-linecap="round"/>
+</svg>
