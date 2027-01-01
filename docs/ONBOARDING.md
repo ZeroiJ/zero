@@ -143,4 +143,4 @@ Total v0 code is about 3.4k lines of Blood. Read in this order: `src/types.blood
 | exits `2` | all providers rate-limited/unavailable; retry after `provider_state.blocked_until_ms` |
 | `agy` says authentication required | run `agy login` (or keep `opencode` first in `workers`) |
 | Blood build prints Clang loop-vectorization warning | known Clang `23.1.5` issue; upgrade Clang to `23.1.8+` or set `BLOOD_CC` |
-| `zero cancel` during a live worker | v0 checks cancellation between stages; in-flight worker PID kill is not yet wired |
+| `zero cancel` during a live worker | records `cancel_requested`, sends `-TERM` to the recorded worker process group (`-pid`), and polls every ~250 ms to `abort()` if still alive |

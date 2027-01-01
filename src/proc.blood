@@ -32,8 +32,9 @@ fn write_log_chunk(log_fd: Option<std.os.Fd>, bytes: [u8]) needs { std.sys.Fs, s
 }
 
 /// Run a subprocess with wall-clock timeout, own process group kill on timeout,
-/// safe pipe draining, and optional combined streaming log file.
-pub fn run_proc(
+/// safe pipe draining, optional combined streaming log file, and optional live
+/// worker PID persistence/cancellation check.
+pub fn run_proc_tracked(
     program: str,
     args: Vec<str>,
     cwd: str,
@@ -41,6 +42,8 @@ pub fn run_proc(
     timeout_sec: u64,
     log_path: str,
     merge_stderr: bool,
+    db_path: str,
+    task_id: str,
 ) -> SubprocResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
     let start_ms = now_ms()
     let owned_args = Vec.with_capacity<str>(args.len())
@@ -76,6 +79,24 @@ pub fn run_proc(
     let child = std.sys.spawn_io(cmd, opts) catch {
         e => fail env_err("failed to spawn '$program': ${e.path}"),
     }
+    let tracked = !db_path.is_empty() && !task_id.is_empty()
+    let child_pid = child.pid().to_i64()
+    if tracked && child_pid > 0 {
+        let rec_res: Result<(), ZeroError> = try {
+            let store = Store.open(db_path)?
+            defer store.close()
+            store.set_active_pid(task_id, child_pid, start_ms)?
+            store.append_event(task_id, "worker_spawned", "{\"pid\":$child_pid,\"program\":${json_escape(program)}}", start_ms)?
+            ()
+        }
+        match rec_res {
+            .Ok(_) => (),
+            .Err(e) => {
+                child.abort()
+                fail e
+            },
+        }
+    }
 
     let deadline_ms = if timeout_sec > 0 { start_ms + timeout_sec.to_i64() * 1000 } else { 0 }
     let out_buf = std.bytes.Bytes.new()
@@ -93,13 +114,36 @@ pub fn run_proc(
     let done_out = false
     let done_err = merge_stderr
     let timed_out = false
+    let cancelled = false
+    let next_cancel_check_ms = start_ms + 250
     let exited: Option<std.sys.Exit> = .None
     let slice_ns: u64 = 50000000
 
     loop {
-        if deadline_ms > 0 && now_ms() >= deadline_ms {
+        let cur_ms = now_ms()
+        if deadline_ms > 0 && cur_ms >= deadline_ms {
             timed_out = true
             break
+        }
+        if tracked && cur_ms >= next_cancel_check_ms {
+            next_cancel_check_ms = cur_ms + 250
+            let cstore = Store.open(db_path) catch {
+                e => {
+                    std.sys.Stdio.eprintln("warn: cancel check failed: ${e.msg}")
+                    break
+                },
+            }
+            let req = cstore.is_cancel_requested(task_id) catch {
+                ZeroError { msg, .. } => {
+                    std.sys.Stdio.eprintln("warn: cancel read failed: $msg")
+                    false
+                },
+            }
+            cstore.close()
+            if req {
+                cancelled = true
+                break
+            }
         }
         if !done_out {
             chunk.clear()
@@ -137,7 +181,7 @@ pub fn run_proc(
         }
     }
 
-    let exit_code: i64 = if timed_out {
+    let exit_code: i64 = if timed_out || cancelled {
         child.abort()
         -1
     } else {
@@ -159,17 +203,35 @@ pub fn run_proc(
         .None => (),
     }
 
+    if tracked && child_pid > 0 {
+        let store = Store.open(db_path)?
+        defer store.close()
+        store.set_active_pid(task_id, 0, now_ms())?
+    }
+
     let stdout = std.text.from_utf8_lossy(out_buf.view_of())
     let stderr = std.text.from_utf8_lossy(err_buf.view_of())
     let dur = now_ms() - start_ms
     SubprocResult {
         exit_code: exit_code,
         timed_out: timed_out,
-        cancelled: false,
+        cancelled: cancelled,
         duration_ms: if dur < 0 { 0 } else { dur },
         stdout: stdout,
         stderr: stderr,
     }
+}
+
+pub fn run_proc(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Option<Vec<str>>,
+    timeout_sec: u64,
+    log_path: str,
+    merge_stderr: bool,
+) -> SubprocResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    run_proc_tracked(program, args, cwd, env, timeout_sec, log_path, merge_stderr, "", "")?
 }
 
 /// Best-effort process group kill (used during boot recovery and cancel).

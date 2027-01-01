@@ -8,7 +8,7 @@
 
 Zero takes a task for a git repository, runs a headless coding agent inside a sandboxed worktree, enforces the repository's verification gate, retries with feedback, and stops for a human `approve` or `reject`. State lives locally in SQLite; project memory lives in [Etch](https://tryetch.site). No cloud telemetry, no paid-only dependencies, no Chromium.
 
-> **Status:** `zero-core` v0 is implemented and passing its test suite against fake providers. Live quota-consuming `opencode`/`agy` runs have not been exercised end-to-end yet; `agy` requires `agy login` before it can act as a fallback.
+> **Status:** `zero-core` v0 is complete and verified against both fake providers and a live `opencode` (`opencode/deepseek-v4.1-flash-free`) smoke test inside `bwrap`. `agy` requires `agy login` before it can act as a fallback.
 
 ## What v0 does
 
@@ -193,9 +193,8 @@ Reload `systemd-logind` (`sudo systemctl restart systemd-logind`) after editing.
 
 ## Known v0 limits
 
-- Live `opencode`/`agy` runs (real quota, real credentials) are not yet part of automated tests.
-- `zero cancel` checks cancellation between pipeline stages; it does not yet kill an in-flight worker PID.
-- `agy` is unauthenticated on a fresh host until `agy login` is run.
+- Live `opencode` runs are smoke-tested manually (not part of `blood test`, which uses fakes); `agy` is unauthenticated on a fresh host until `agy login` is run (its auth failure is classified as `auth` and blocks the provider for 1 hour without consuming an attempt).
+- `zero cancel` records `cancel_requested`, signals the active worker process group (`-pid`), and `run_proc_tracked` polls SQLite every ~250 ms to abort resistant children; a worker that ignores `SIGTERM` inside a short window waits up to ~250 ms for `abort()`.
 - The sandbox has unrestricted network access in v0 (egress restriction is v0.2).
 - No `zero daemon`, HTTP API, Tailscale serve, or analytics dashboard yet.
 

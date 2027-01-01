@@ -297,3 +297,67 @@ exit 1
     assert logged.contains("--project $repo")
     }
 }
+
+test "cancel_task kills active worker process group and preserves artifacts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zero-cancel-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db_path = std.path.join(root, "zero.db")
+        let store = Store.open(db_path)?
+        defer store.close()
+        store.create_task("tc1", root, "abcd1234", "long task", "main", "deadbeef", "zero/tc1", root, 2, 1000)?
+        store.transition("tc1", .Running, "start", "{}", "", 1010)?
+
+        // Spawn a background shell that waits for active_pid to be recorded in SQLite, then sets cancel_requested=1 and kills -pgid.
+        let trigger_cmd = std.sys.Command {
+            program: "/bin/sh",
+            args: {
+                let a = Vec.new<str>()
+                a.push("-c")
+                a.push("""
+for i in $$(seq 1 40); do
+  sleep 0.1
+  if [ -f "$root/pid.txt" ]; then
+    break
+  fi
+done
+python3 -c 'import sqlite3,sys; con=sqlite3.connect(sys.argv[1]); con.execute("UPDATE tasks SET cancel_requested=1 WHERE id=?", (sys.argv[2],)); con.commit()' "$db_path" "tc1"
+""")
+                a
+            },
+            cwd: root.clone(),
+            env: .None,
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 0,
+        }
+        let trigger = std.sys.spawn_io(trigger_cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false })?
+        let wargs = Vec.new<str>()
+        wargs.push("-c")
+        wargs.push("echo $$$$ > \"$root/pid.txt\"; sleep 30 & wait")
+        let res = match try run_proc_tracked("/bin/sh", wargs, root, .None, 15, std.path.join(root, "worker.log"), false, db_path, "tc1") {
+            .Ok(r) => {
+                let _ = trigger.close_exit()?
+                r
+            },
+            .Err(e) => {
+                trigger.abort()
+                fail e
+            },
+        }
+        assert res.cancelled
+        assert !res.timed_out
+        assert std.sys.Fs.exists(std.path.join(root, "worker.log"))?
+        let .Some(t_after) = store.get_task("tc1")? else { assert false }
+        assert t_after.active_pid == 0
+        let events = store.get_events("tc1")?
+        let saw_spawned = false
+        for ev in events {
+            if ev.kind == "worker_spawned" && ev.data_json.contains("\"pid\":") {
+                saw_spawned = true
+            }
+        }
+        assert saw_spawned
+    }
+}

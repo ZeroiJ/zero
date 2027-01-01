@@ -358,8 +358,14 @@ pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Host }
                 "{\"action\":\"worker\",\"attempt\":$attempt,\"provider\":${json_escape(prov)},\"model\":${json_escape(inv.model)}}",
                 now_ms(),
             )?
-            let res = run_proc(inv.program, inv.args, inv.cwd, inv.env, zero_cfg.worker_timeout_sec, out_path, false)?
+            let res = run_proc_tracked(inv.program, inv.args, inv.cwd, inv.env, zero_cfg.worker_timeout_sec, out_path, false, db_path, task_id)?
             cleanup_opencode_mountpoints(worktree, inv.created_opencode_dir, inv.created_agents_dir)
+            if res.cancelled || store.is_cancel_requested(task_id)? {
+                store.set_active_pid(task_id, 0, now_ms())?
+                record_cmd_event(mut store, task_id, "worker_cancelled", "$prov (attempt $attempt)", res)?
+                store.transition(task_id, .Cancelled, "cancelled", "{}", "cancelled by user", now_ms())?
+                return RunSummary { exit_code: EXIT_FAILED, task_id: task_id, status: "cancelled", message: "task $task_id cancelled\nworktree: $worktree\nartifacts: $artifacts_dir" }
+            }
             record_cmd_event(mut store, task_id, "worker_result", "$prov (attempt $attempt)", res)?
 
             let parsed = parse_worker_result(prov, res.stdout, res.stderr, res.exit_code, res.timed_out)
@@ -544,6 +550,10 @@ pub fn cancel_task(task_id: str) -> str needs { std.sys.Host } fails { ZeroError
         store.transition(task_id, .Cancelled, "cancelled", "{}", "cancelled by user", now_ms())?
         return "cancelled $task_id\n"
     }
+    if task.active_pid > 0 {
+        kill_pgid_best_effort(task.active_pid)
+        return "cancel requested for $task_id (signalled process group -${task.active_pid})\n"
+    }
     "cancel requested for $task_id (current state: ${task.status})\n"
 }
 
@@ -557,7 +567,8 @@ pub fn show_status(task_id_opt: Option<str>) -> str needs { std.sys.Host } fails
                 fail env_err("task not found: $tid")
             }
             let runs = store.get_worker_runs(tid)?
-            let out = "id: ${t.id}\nstatus: ${t.status}\nrepo: ${t.repo}\nbranch: ${t.branch}\nworktree: ${t.worktree}\nbase: ${t.base_branch} (${t.base_commit})\nattempt: ${t.attempt}/${t.max_attempts}\nprompt: ${t.prompt}\n"
+            let events = store.get_events(tid)?
+            let out = "id: ${t.id}\nstatus: ${t.status}\nrepo: ${t.repo}\nbranch: ${t.branch}\nworktree: ${t.worktree}\nbase: ${t.base_branch} (${t.base_commit})\nattempt: ${t.attempt}/${t.max_attempts}\nevents: ${events.len()}\nprompt: ${t.prompt}\n"
             if !t.error.is_empty() {
                 out.push("error: ${t.error}\n")
             }

@@ -44,10 +44,11 @@ fn row_to_task(row: view bsqlite.OutRow) -> Task {
         attempt: val_i64(row, 9).to_u64(),
         max_attempts: val_i64(row, 10).to_u64(),
         cancel_requested: val_i64(row, 11) != 0,
-        created_at_ms: val_i64(row, 12),
-        updated_at_ms: val_i64(row, 13),
-        finished_at_ms: val_opt_i64(row, 14),
-        error: val_str(row, 15).clone(),
+        active_pid: val_i64(row, 12),
+        created_at_ms: val_i64(row, 13),
+        updated_at_ms: val_i64(row, 14),
+        finished_at_ms: val_opt_i64(row, 15),
+        error: val_str(row, 16).clone(),
     }
 }
 
@@ -208,7 +209,7 @@ pub fn Store.get_task(mut s: Store, id: str) -> Option<Task> needs { std.sys.Fs 
     let p = Vec.new<bsqlite.OwnedVal>()
     p.push(bsqlite.OwnedVal.text(id))
     let rs = s.db.query_params(
-        "SELECT id, repo, repo_hash, prompt, base_branch, base_commit, branch, worktree, status, attempt, max_attempts, cancel_requested, created_at_ms, updated_at_ms, finished_at_ms, error FROM tasks WHERE id = ?;",
+        "SELECT id, repo, repo_hash, prompt, base_branch, base_commit, branch, worktree, status, attempt, max_attempts, cancel_requested, active_pid, created_at_ms, updated_at_ms, finished_at_ms, error FROM tasks WHERE id = ?;",
         p.view_of(),
     ) catch { e => fail db_err("get_task", e) }
     match rs.get(0) {
@@ -219,7 +220,7 @@ pub fn Store.get_task(mut s: Store, id: str) -> Option<Task> needs { std.sys.Fs 
 
 pub fn Store.list_tasks(mut s: Store) -> Vec<Task> needs { std.sys.Fs } fails { ZeroError } {
     let rs = s.db.query(
-        "SELECT id, repo, repo_hash, prompt, base_branch, base_commit, branch, worktree, status, attempt, max_attempts, cancel_requested, created_at_ms, updated_at_ms, finished_at_ms, error FROM tasks ORDER BY created_at_ms DESC;",
+        "SELECT id, repo, repo_hash, prompt, base_branch, base_commit, branch, worktree, status, attempt, max_attempts, cancel_requested, active_pid, created_at_ms, updated_at_ms, finished_at_ms, error FROM tasks ORDER BY created_at_ms DESC;",
     ) catch { e => fail db_err("list_tasks", e) }
     let out = Vec.new<Task>()
     for i in 0..rs.len() {

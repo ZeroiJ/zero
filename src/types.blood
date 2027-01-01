@@ -158,6 +158,7 @@ pub struct Task {
     pub attempt: u64,
     pub max_attempts: u64,
     pub cancel_requested: bool,
+    pub active_pid: i64,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub finished_at_ms: Option<i64>,
