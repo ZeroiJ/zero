@@ -147,8 +147,8 @@ Common run facts stored in `worker_runs`: provider, model, session_id, exit_code
 
 | Provider | Headless invocation | Edit (implementer) | Read-only (explorer) | Output |
 |---|---|---|---|---|
-| `opencode` | `opencode run --format json --archived --title "zero:<id>" --session <sid> --model <m> <prompt>` | `--agent zero-implementer --auto` | `--agent zero-explorer` (agent config denies edit) | JSON event stream |
-| `agy` | `agy --print --output-format json --print-timeout <sec> <prompt>` | `--mode accept-edits` | `--mode plan` | JSON |
+| `opencode` | `opencode run --standalone --format json --archived --title "zero:<id>" --session <sid> --model <m> <prompt>` | `--agent zero-implementer --auto` | `--agent zero-explorer` (agent config denies edit) | JSON event stream |
+| `agy` | `agy --output-format json --no-server --print-timeout <sec>s --print=<prompt>` | `--mode accept-edits` | `--mode plan` | JSON |
 | `ollama` (v0.2) | `ollama run <model>` | n/a | n/a | text |
 
 - `--attach` in the old spec → actual opencode flag is `--server <url>`; warm server use is deferred to v0.1 (spike 2).
@@ -233,11 +233,7 @@ Workers are untrusted; verification commands are not.
   - Deterministic `etch save` with title `zero task <short-id>: <status> (<repo-name>)` and body containing: repo, base commit, prompt (trimmed), attempts, providers/models used, gate result + failing command, diffstat, commit sha/worktree path, lesson line if any.
   - If the save fails: task is marked `failed` with an `etch_error` event; artifacts/diff are preserved; CLI exits non-zero.
   - `etch hook` synthesis is **not** assumed; worker-level hooks are covered by the spike below.
-- **Worker-level Etch hooks (spike required):** opencode's globally installed Etch hooks may fire inside worktrees and record against the worktree path instead of the managed repo. Decide after spike (in order of preference):
-  1. run worktrees under a path where Etch resolves the main repo (e.g., inside the repo under `.zero/worktrees/`, gitignored), or
-  2. pass the project explicitly via an Etch env var if supported, or
-  3. disable Etch hooks in the worker environment and let the daemon record deterministic `etch save` entries from the worker event log.
-  Record the chosen wiring here before implementing the pipeline.
+- **Worker-level Etch hooks (decided from spike 1):** Etch 0.1.1 already resolves git worktrees to the main repo path, and `opencode`'s `~/.config/opencode/plugins/etch.ts` silently ignores spawn errors when `~/.etch` is absent. In Zero's `bwrap` sandbox, `~/.etch` and `~/.config/opencode/plugins/etch.ts` are **not** mounted (only `opencode.json` and auth/state dirs are mounted), so worker-level hooks are effectively disabled inside the sandbox. The Zero daemon records deterministic `etch save` entries post-flight with `--project <realpath(repo)>`. (Option 3.)
 - **Retro (deterministic, no LLM):** build a 1–3 line lesson from gate outcome, failing command/error signature, and diffstat. Dedupe by normalized-text hash in SQLite `lessons`. Append to Zero's per-repo state `~/.local/share/zero/repos/<repo-hash>/lessons.md` — **never** edit the managed repo's `AGENTS.md`/`SKILL.md` directly.
 - **Proposed doc updates (v0.1):** write suggested `AGENTS.md`/`SKILL.md` changes to `~/.local/share/zero/repos/<repo-hash>/proposed/`; promotion is explicit (`zero promote <file>`), user-controlled.
 - **Injection cap:** pre-flight memory block 6 KiB; injected repo docs (`AGENTS.md`, lessons) capped at 8 KiB total, AGENTS.md first, newest lessons after.
@@ -317,10 +313,39 @@ Workers are untrusted; verification commands are not.
 
 ---
 
-## 13. Open spikes (do before / at the start of coding)
+## 13. Open spikes (resolved 2027-01-01)
 
-1. **Etch × worktrees:** run `etch` inside a git worktree; check which project the memory lands under; inspect whether an env var / `--project` in hook config works; capture a real `etch hook` stdin payload to see if synthesizing events is viable.
-2. **opencode:** prompt input (argv vs stdin), agent config path + how to define `zero-implementer`/`zero-explorer` permissions, `--server` / warm-server behavior (`opencode serve` availability), `--session` continuation in `run`, `--format json` event schema, and what a rate-limit error looks like.
-3. **agy:** `--mode` permission semantics, `--output-format json` shape, rate-limit error shape, session resume flag.
-4. **bwrap profile:** minimal mounts that let opencode/agy authenticate and run while hiding `~/.ssh`, `~/.gnupg`, `~/.etch`, `~/.config/zero`.
-5. **Blood Browser × sandbox:** `blood-browser 0.1.14` is installed; verify `doctor`, a localhost screenshot/extract inside bwrap (fonts, certs, `/tmp` needs), whether the CLI needs any state dir, and later `serve --cdp` token mode. Confirm no network-restriction surprise in v0.
+1. **Etch × worktrees — Result:**
+   - Tested `etch 0.1.1` against an isolated `--database` with a temp git repo and external worktree.
+   - `etch save` inside a git worktree *without* `--project` resolves `memories.project` to the main repo path automatically; passing `--project <realpath(repo)>` explicitly also lands there.
+   - `etch save --kind` accepts only `goal`, `fix`, `preference`, or `decision`.
+   - `etch search` exits `0` in all cases tested: prints `no memories found` on an empty DB, and `nothing matched. Newest memories of this project:` followed by entries when non-empty with no query match.
+   - `etch.ts` opencode plugin spawns `etch hook <event> --agent opencode` with stdin JSON `{session_id, cwd, ...fields}` (`session.created`, `prompt`, `execute.after`, `session.execution.succeeded`). Synthetic `etch hook` calls exit `0`, but `memories` remained empty for those three events without session completion state — synthetic hooking is not relied on.
+   - **Chosen wiring:** option 3 — omit `~/.etch` and `~/.config/opencode/plugins/etch.ts` from the worker `bwrap` sandbox; daemon runs deterministic `etch search` pre-flight and `etch save` post-flight with `--project <realpath(repo)>`.
+
+2. **opencode (`v2.6.7`) — Result:**
+   - Both argv message and stdin work in `opencode run` (both exited `1` on invalid model error).
+   - Wrapper `/usr/bin/opencode` sets `OPENCODE_DISABLE_AUTOUPDATE=1` and execs `/usr/lib/opencode/opencode`.
+   - `opencode run` flags: `--format json`, `--archived`, `--title`, `--session`/`-s`, `--model`/`-m`, `--agent`, `--auto`, `--standalone` (private server), `--server <url>`. `opencode serve --hostname --port` exists for v0.1 warm-server reuse.
+   - JSON error event schema: `{"type":"error","timestamp":<ms>,"sessionID":"ses_...","error":{"type":"provider.no-route","message":"..."}}` (note camelCase `sessionID`).
+   - Built-in agents: `build` (edit allowed), `plan` (edit denied, read/shell/etc.), `explore` (subagent, read-only). Custom primary agents defined in `<worktree>/.opencode/agents/<name>.md` (YAML frontmatter `description`, `mode: primary`, `permission: { edit: deny, write: deny, patch: deny }`) are parsed by `opencode debug agents` (`edit`/`write`/`patch: deny` all map to `{"action":"edit","resource":"*","effect":"deny"}`). `OPENCODE_CONFIG_CONTENT` did not register `zero-explorer` in `debug agents`.
+   - Note: `opencode debug agents` calls `service.ensure` (even inside `bwrap` without `service.json`, colliding on the host's default port `49374` if shared); workers MUST pass `--standalone` and omit `$HOME/.local/state/opencode/service.json`. For v0 custom agents, bind-mount Zero's generated agent dir read-only at `<worktree>/.opencode/agents` (or use `--agent build` / `--agent plan` when mountpoints must stay clean); we ro-bind Zero's generated `zero-implementer.md`/`zero-explorer.md` and remove any empty mountpoint dir created by `bwrap` afterward.
+   - Rate-limit/quota shapes were not provoked against live quota; adapter matches `429`, `Too Many Requests`, `rate limit`, `rate_limit`, `insufficient_quota`, `quota exceeded`, `retry-after`, and auth failures (`unauthorized`, `401`, `authentication`, `api key`).
+
+3. **agy (`1.6.1`) — Result:**
+   - `--print` consumes the next argv token as the prompt! Passing `--print --output-format json "msg"` treats `"--output-format"` as the prompt and fails. Must pass `--print=<prompt>` and place `--output-format json` separately.
+   - Flags confirmed: `--mode` (`accept-edits`, `auto`, `plan`), `--output-format` (`text`, `json`, `stream-json`), `--print-timeout <dur>`, `--conversation`/`-r`/`--resume <id>`, `--no-server` (embedded server), `--model`, `--sandbox`.
+   - JSON error schema (exit `1`; `agy` is currently unauthenticated on this host): `{"conversation_id":"","status":"ERROR","response":"","error":"authentication failed or timed out","duration_seconds":...,"num_turns":0,"usage":{...},"finished_reason":"error"}`.
+   - Rate-limit error shape was not provoked (unauthenticated); adapter classifies `429`/rate-limit/quota and auth (`authentication required`, `authentication failed`, `401`, `unauthorized`) text from both `error` JSON field and stderr.
+
+4. **bwrap profile (`bubblewrap 0.13.1`) — Result:**
+   - Minimal mounts verified: `--ro-bind /usr /usr`, `--symlink usr/bin /bin`, `--symlink usr/lib /lib`, `--symlink usr/lib /lib64`, `--ro-bind /etc/ld.so.cache`, `/etc/resolv.conf`, `/etc/nsswitch.conf`, `/etc/hosts`, `/etc/ssl`, `/etc/ca-certificates`, `/etc/fonts`, `--proc /proc`, `--dev /dev`, `--tmpfs /tmp`, `--tmpfs $HOME`, `--clearenv`, env `PATH`/`HOME`/`LANG`/`TERM` (+ `OPENCODE_DISABLE_AUTOUPDATE=1`), rw `--bind <worktree> <worktree>`, `--chdir <worktree>`.
+   - `opencode`: ro-bind `$HOME/.config/opencode/opencode.json` (omitting `plugins/etch.ts` and `service.json`), rw-bind `$HOME/.local/share/opencode`, empty tmpfs dir for `$HOME/.local/state/opencode`. Verified `~/.ssh`, `~/.gnupg`, `~/.etch`, `~/.config/zero` do not exist inside sandbox.
+   - `agy`: ro-bind real `agy` binary into `$HOME/.local/bin/agy`, rw-bind `$HOME/.gemini/antigravity-cli`, ro-bind `$HOME/.gemini/config`. Verified `agy --output-format json --no-server --print-timeout 5s --print=hi` runs cleanly inside `bwrap` (reports unauthenticated JSON exit 1 until `agy login` is run).
+
+5. **Blood Browser × sandbox (`blood-browser 0.1.14`) — Result:**
+   - Host `blood-browser doctor`: 836 font files, 112 trusted roots, ~18 MiB RSS, exit `0`.
+   - Inside minimal `bwrap` without `/etc/ssl` + `/etc/ca-certificates`: `trusted roots: 0`, exits `3`.
+   - Binding to `/usr/local/bin/blood-browser` fails (read-only `/usr`); must ro-bind to `$HOME/.local/bin/blood-browser` (inside tmpfs `$HOME`) and put `$HOME/.local/bin` on `PATH`.
+   - With `/etc/ssl`, `/etc/ca-certificates`, and `/etc/fonts` ro-bound: `doctor` passes (`652` font files, `112` trusted roots, exit `0`), localhost `screenshot` writes PNG (`9480` bytes, exit `0`), localhost `extract` returns `{"title":"Hello Zero","p":"ok"}` (exit `0`).
+   - Only creates `$HOME/.cache/blood-browser/{fonts.idx,.fonts-index-lock}` (works on tmpfs `$HOME`, no host state mount needed). Loopback network works with default shared netns in v0.
