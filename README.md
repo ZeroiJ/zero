@@ -1,41 +1,85 @@
-# Zero (`zero-core` v0)
+<p align="center">
+  <img src="assets/brand/zero-mark-ruby-256.png" width="128" alt="Zero logo">
+</p>
 
-Local-first Agentic Development Environment (ADE) and software factory written in Blood.
+# Zero
 
-Zero wraps headless CLI coding agents (`opencode`, `agy`) inside a bubblewrap (`bwrap`) sandbox with:
-- Isolated Git worktrees outside managed repos (`~/.local/share/zero/worktrees/<repo>-<hash8>/<task-id>`)
-- Deterministic SQLite state machine with write-ahead `task_events` (`~/.local/share/zero/zero.db`)
-- Pre-flight Etch memory injection and deterministic post-flight `etch save` + deduplicated `lessons.md`
-- Verification gate execution and retry-with-feedback (tail 8 KiB, ANSI-stripped)
-- Provider rate-limit fallback and exponential backoff (`opencode` → `agy`)
-- Read-only Blood Browser CLI mounted inside the worker sandbox
+**A local-first Agentic Development Environment (ADE) and software factory, written in [Blood](https://blood-lang.org/).**
 
-See [zero_ade_specification.md](zero_ade_specification.md) and [zero_ade_solutions.md](zero_ade_solutions.md) for architecture contracts and §13 spike findings.
+Zero takes a task for a git repository, runs a headless coding agent inside a sandboxed worktree, enforces the repository's verification gate, retries with feedback, and stops for a human `approve` or `reject`. State lives locally in SQLite; project memory lives in [Etch](https://tryetch.site). No cloud telemetry, no paid-only dependencies, no Chromium.
+
+> **Status:** `zero-core` v0 is implemented and passing its test suite against fake providers. Live quota-consuming `opencode`/`agy` runs have not been exercised end-to-end yet; `agy` requires `agy login` before it can act as a fallback.
+
+## What v0 does
+
+```text
+zero run <repo> "<task>"
+  1. Validate .zero/factory.yaml
+  2. Pre-flight: search Etch for relevant project memories and inject them (6 KiB cap)
+  3. Create an isolated git worktree + branch zero/<task-id>
+  4. Run a worker (opencode, fallback agy) inside bwrap with a read-only Blood Browser CLI
+  5. Run the repo's verify commands in the worktree
+  6. On gate failure: feed back the last 8 KiB of output and retry in the same worktree
+  7. On gate pass: write diff.patch + deterministic retro + Etch save, then wait at review_ready
+  8. Human runs zero approve (merge --no-ff + cleanup) or zero reject [--cleanup]
+```
+
+If all providers are rate-limited/unavailable the task becomes `blocked`; infra failures fall back within the same attempt. If the process dies mid-task, boot recovery requeues interrupted work from the write-ahead `task_events` log.
+
+## Scope
+
+| Included in v0 (`zero-core`) | Deferred |
+|---|---|
+| Single worker per task, one worktree per task | v0.1: planner JSON fan-out, read-only explorer, `zero daemon` + HTTP API, `ntfy`, lesson promotion, browser evidence config |
+| `opencode` → `agy` fallback with backoff | v0.2: parallel implementers, Ollama adapter, egress-restricted sandbox |
+| Verification gate + retry-with-feedback | Later: mobile PWA, analytics/dashboard, multi-user |
+| Etch pre-flight injection + deterministic post-flight save + lessons | |
+| SQLite state, write-ahead events, crash recovery, single-instance lock | |
+| Approve/reject/cleanup CLI, artifacts, bwrap sandbox, Blood Browser CLI | |
+
+Design contracts live in [`zero_ade_solutions.md`](zero_ade_solutions.md) (v0 companion; wins on conflict) and [`zero_ade_specification.md`](zero_ade_specification.md) (base spec).
 
 ## Prerequisites
 
-- **Blood `0.0.30`** (pinned; check `blood guide upgrading` before bumping)
-- **Clang 16+** (arm64: 18+). Note: Clang `23.1.5` triggers an O2 loop-vectorization miscompile warning from Blood. Install Clang `23.1.8+` or set `BLOOD_CC` to a working Clang binary if builds misbehave.
-- **`bubblewrap` (`bwrap`)** (tested on `0.13.1`) — required unless `ZERO_UNSANDBOXED=1` is set for development
-- **`git`**
-- **`etch`** (`0.1.1`) — required for pre-flight memory search and post-flight save
-- **Workers:** `opencode` (`v2.6.7`) and/or `agy` (`1.6.1`)
-- **Headless browser (optional tool in sandbox):** `blood-browser` (`0.1.14`, no Chromium)
+| Tool | Version / notes |
+|---|---|
+| **Blood** | `0.0.30` pinned (see `package.lock`) |
+| **Clang** | 16+ (arm64: 18+). Clang `23.1.5` prints a known O2 loop-vectorization warning; upgrade to `23.1.8+` or set `BLOOD_CC` if builds misbehave |
+| **git** | required |
+| **bubblewrap** (`bwrap`) | tested on `0.13.1`; required unless `ZERO_UNSANDBOXED=1` for development |
+| **Etch** | tested on `0.1.1`; required for pre-flight search and post-flight save |
+| **Workers** | `opencode` (`v2.6.7`) and/or `agy` (`1.6.1`, needs login); at least one for live runs |
+| **blood-browser** | `0.1.14`; optional worker tool, mounted read-only into the sandbox |
+| **SQLite** | via official Blood `bsqlite` package; no system CLI required |
 
-## Build & Install
+## Quickstart
 
 ```sh
+git clone https://github.com/ZeroiJ/zero.git
+cd zero
+
 blood check
 blood lint
-blood test
+blood test --show-output
 blood build -o ~/.local/bin/zero
 ```
 
-(The repository ignores `/zero_core` if you build locally with `blood build -o ./zero_core`.)
+Run from a repository that has a `.zero/factory.yaml`:
 
-## Configuration
+```sh
+zero run /path/to/repo "Add input validation to the config loader"
+zero list
+zero status <task-id>
+zero diff <task-id>
+zero logs <task-id>
+zero approve <task-id>
+# or
+zero reject <task-id> [--cleanup]
+```
 
-### Per-repo `.zero/factory.yaml` (required)
+### Configuration
+
+Per-repo `.zero/factory.yaml` (required; missing or invalid exits `3`):
 
 ```yaml
 version: 1
@@ -51,9 +95,7 @@ retry:
 workers: [opencode, agy]
 ```
 
-If `.zero/factory.yaml` is missing or invalid, `zero run` refuses before creating a worktree and exits `3`.
-
-### Optional `~/.config/zero/config.yaml` (mode `0600`)
+Optional user config `~/.config/zero/config.yaml` (mode `0600`):
 
 ```yaml
 data_dir: /home/<user>/.local/share/zero
@@ -65,46 +107,50 @@ models:
   agy: ""
 ```
 
-Environment overrides for development/tests: `ZERO_CONFIG`, `ZERO_DATA_DIR`, `ZERO_ETCH_BIN`, `ZERO_ETCH_DB`, `ZERO_OPENCODE_BIN`, `ZERO_AGY_BIN`, `ZERO_FAKE_WORKER_BIN`, `ZERO_BLOOD_BROWSER_BIN`, `ZERO_UNSANDBOXED=1` (loudly disables `bwrap`).
-
-## CLI Usage
-
-```sh
-zero run <repo> "<task prompt>"
-zero status [<id>]
-zero list
-zero diff <id>
-zero logs <id>
-zero approve <id>
-zero reject <id> [--cleanup]
-zero cancel <id>
-```
+Environment overrides (development/tests): `ZERO_CONFIG`, `ZERO_DATA_DIR`, `ZERO_ETCH_BIN`, `ZERO_ETCH_DB`, `ZERO_OPENCODE_BIN`, `ZERO_AGY_BIN`, `ZERO_FAKE_WORKER_BIN`, `ZERO_BLOOD_BROWSER_BIN`, `ZERO_UNSANDBOXED=1` (loudly disables `bwrap`).
 
 ### Exit codes
 
-- `0` — `review_ready` / success
-- `1` — `failed` (attempts exhausted, Etch post-flight failure, git/worktree failure, cancelled)
-- `2` — `blocked` (all providers rate-limited/unavailable)
-- `3` — usage, config, or environment error (missing `.zero/factory.yaml`, missing `bwrap`, Etch pre-flight failure, invalid state for approve/reject, etc.)
+| Code | Meaning |
+|---|---|
+| `0` | `review_ready` / success |
+| `1` | `failed` (attempts exhausted, Etch post-flight failure, git/worktree failure, cancelled) |
+| `2` | `blocked` (all providers rate-limited/unavailable) |
+| `3` | usage, config, or environment error |
 
-### Artifacts & State
+### State & artifacts
 
-- SQLite DB & lock: `~/.local/share/zero/zero.db`, `~/.local/share/zero/daemon.lock`
-- Per-task artifacts: `~/.local/share/zero/tasks/<task-id>/` (`prompt.md`, `attempt-<n>-<provider>.jsonl|log`, `verify-<n>-<name>.log`, `diff.patch`, `retro.md`)
+- SQLite DB + lock: `~/.local/share/zero/zero.db`, `~/.local/share/zero/daemon.lock`
+- Task artifacts: `~/.local/share/zero/tasks/<task-id>/` — `prompt.md`, `attempt-<n>-<provider>.jsonl|log`, `verify-<n>-<name>.log`, `diff.patch`, `retro.md`
 - Worktrees: `~/.local/share/zero/worktrees/<repo-name>-<hash8>/<task-id>` on branch `zero/<task-id>`
-- Deduplicated lessons: `~/.local/share/zero/repos/<hash8>/lessons.md` (Zero never edits a managed repo's `AGENTS.md`/`SKILL.md`)
+- Lessons: `~/.local/share/zero/repos/<hash8>/lessons.md` (Zero never edits a managed repo's `AGENTS.md`/`SKILL.md`)
 
-`zero approve <id>` refuses if the checkout is dirty, on a different branch, or if the base branch moved since `base_commit`. Otherwise it commits worktree edits onto `zero/<id>`, merges with `git merge --no-ff`, removes the worktree, and deletes the merged branch.
+`zero approve <id>` refuses if the checkout is dirty, on a different branch, or the base branch moved since `base_commit`. `zero reject <id>` removes the worktree and keeps the branch unless `--cleanup` is passed.
 
-`zero reject <id>` removes the worktree and keeps branch `zero/<id>` unless `--cleanup` is passed.
+## How it works
+
+- **Language:** all orchestration code is Blood (`zero_core` package; official deps `yaml`, `ansi`, `bsqlite`).
+- **Workers are untrusted:** launched inside `bwrap` with a minimal mount set, `--clearenv`, and no `~/.ssh`, `~/.gnupg`, `~/.etch`, or `~/.config/zero`. Verification commands are trusted and run unsandboxed.
+- **Etch:** worker-side hooks are disabled in the sandbox; Zero runs deterministic `etch search` / `etch save --project <realpath(repo)>` itself and stores lessons outside the repo.
+- **Blood Browser:** the CLI is mounted read-only into the worker sandbox. Browser evidence config and a managed CDP service are v0.1.
+- **Single instance & per-repo locking:** one active task per repo in v0; a second daemon instance exits `3`.
+
+See [`zero_ade_solutions.md`](zero_ade_solutions.md) for the full state machine, retry loop, adapter contracts, and §13 spike findings.
+
+## Documentation
+
+- [ONBOARDING.md](ONBOARDING.md) — start here: mental model, repo map, setup, first tasks
+- [CONTRIBUTING.md](CONTRIBUTING.md) — workflow, coding rules, tests, PR checklist
+- [zero_ade_specification.md](zero_ade_specification.md) — mission, constraints, pillars, rules
+- [zero_ade_solutions.md](zero_ade_solutions.md) — v0 contracts and spike results
+- [assets/brand/README.md](assets/brand/README.md) — official mark, palette, usage rules
 
 ## Ops Reference (v0.1 Daemon Preparation)
 
-The persistent `zero daemon` subcommand is planned for v0.1. For reference:
-
-### User systemd unit (`~/.config/systemd/user/zero-daemon.service`)
+The persistent `zero daemon` subcommand is planned for v0.1. These notes are reference for running it under `systemd --user`:
 
 ```ini
+# ~/.config/systemd/user/zero-daemon.service
 [Unit]
 Description=Zero daemon
 [Service]
@@ -115,13 +161,13 @@ RestartSec=5
 WantedBy=default.target
 ```
 
-Enable lingering once so the user manager stays alive after logout:
+Enable lingering so the user manager stays alive after logout:
 
 ```sh
 loginctl enable-linger "$USER"
 ```
 
-### Lid-closed survival (`/etc/systemd/logind.conf.d/zero.conf`, requires sudo)
+Lid-closed survival (`/etc/systemd/logind.conf.d/zero.conf`, requires sudo):
 
 ```ini
 [Login]
@@ -132,6 +178,16 @@ HandleLidSwitchDocked=ignore
 
 Reload `systemd-logind` (`sudo systemctl restart systemd-logind`) after editing.
 
-## Out of Scope in v0
+## Known v0 limits
 
-Planner JSON fan-out, parallel implementers, `zero daemon` / HTTP API / Tailscale serve, `ntfy` push, mobile/PWA UI, Ollama adapter, egress-restricted sandbox, browser evidence config block / CDP service, and lesson promotion UI.
+- Live `opencode`/`agy` runs (real quota, real credentials) are not yet part of automated tests.
+- `zero cancel` checks cancellation between pipeline stages; it does not yet kill an in-flight worker PID.
+- `agy` is unauthenticated on a fresh host until `agy login` is run.
+- The sandbox has unrestricted network access in v0 (egress restriction is v0.2).
+- No `zero daemon`, HTTP API, Tailscale serve, or analytics dashboard yet.
+
+## License
+
+No license file has been added yet; treat the repository as private/all-rights-reserved until one is chosen.
+
+*Built with [Blood](https://blood-lang.org/).*
