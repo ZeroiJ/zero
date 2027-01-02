@@ -13,6 +13,8 @@ pub const MAX_EXPLORER_REPORT_BYTES: u64 = 8192
 pub const MAX_SEARCH_QUERY_BYTES: u64 = 500
 pub const DEFAULT_MAX_ATTEMPTS: u64 = 2
 pub const DEFAULT_VERIFY_TIMEOUT_SEC: u64 = 300
+pub const DEFAULT_BROWSER_TIMEOUT_SEC: u64 = 60
+pub const MAX_WAIT_FOR_BYTES: u64 = 256
 pub const DEFAULT_WORKER_TIMEOUT_SEC: u64 = 900
 pub const DEFAULT_TASK_TIMEOUT_SEC: u64 = 1800
 pub const DEFAULT_API_PORT: u16 = 7777
@@ -216,11 +218,19 @@ pub struct VerifyCmd {
     pub timeout_sec: u64,
 }
 
+pub struct BrowserConfig {
+    pub url: str,
+    pub wait_for: str,
+    pub screenshot: bool,
+    pub extract: str,
+}
+
 pub struct FactoryConfig {
     pub version: u64,
     pub verify: Vec<VerifyCmd>,
     pub max_attempts: u64,
     pub workers: Vec<str>,
+    pub browser: Option<BrowserConfig>,
 }
 
 pub struct WorkerEnv {
@@ -637,6 +647,135 @@ pub fn scrub_secret(text: str, secret: str) -> str {
         return text.clone()
     }
     text.replace(secret, "<REDACTED>")
+}
+
+fn is_valid_host_port(rest: str) -> bool {
+    if !rest.starts_with(":") || rest.len() < 2 {
+        return false
+    }
+    let port_str = rest[1..rest.len()]
+    let p = std.num.parse_u64(port_str) catch {
+        Malformed { .. } | std.Overflow { .. } => return false,
+    }
+    p > 0 && p <= 65535
+}
+
+/// Accept only loopback Host headers (`127.0.0.1`, `localhost`, `[::1]`, with optional `:port`).
+pub fn is_loopback_host(raw_host: str) -> bool {
+    let h = std.text.ascii_lower_str(raw_host.trim())
+    if h.is_empty() {
+        return false
+    }
+    if h.starts_with("[::1]") {
+        let rest = h[5..h.len()]
+        return rest.is_empty() || is_valid_host_port(rest)
+    }
+    if h.starts_with("127.0.0.1") {
+        let rest = h[9..h.len()]
+        return rest.is_empty() || is_valid_host_port(rest)
+    }
+    if h.starts_with("localhost") {
+        let rest = h[9..h.len()]
+        return rest.is_empty() || is_valid_host_port(rest)
+    }
+    false
+}
+
+pub fn validate_browser_url(raw: str) -> str fails { ZeroError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail env_err(".zero/factory.yaml browser.url must be non-empty")
+    }
+    let scheme_len: u64 = if s.starts_with("https://") {
+        8
+    } else if s.starts_with("http://") {
+        7
+    } else {
+        fail env_err(".zero/factory.yaml browser.url must use http:// or https:// (got '$s')")
+    }
+    let rest = s[scheme_len..s.len()]
+    if rest.is_empty() {
+        fail env_err(".zero/factory.yaml browser.url must include a loopback host")
+    }
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let ch = rest.byte(i)
+        if ch <= ' ' {
+            fail env_err(".zero/factory.yaml browser.url must not contain whitespace or control characters")
+        }
+        if auth_end == rest.len() && (ch == '/' || ch == '?' || ch == '#') {
+            auth_end = i
+        }
+    }
+    let authority = rest[0..auth_end]
+    if authority.contains("@") {
+        fail env_err(".zero/factory.yaml browser.url must not contain credentials/userinfo")
+    }
+    if !is_loopback_host(authority) {
+        fail env_err(".zero/factory.yaml browser.url must target a loopback host (127.0.0.1, localhost, or [::1])")
+    }
+    s.clone()
+}
+
+pub fn validate_browser_extract(raw: str) -> str fails { ZeroError } {
+    let s = raw.trim()
+    if s.is_empty() || !s.starts_with("{") {
+        fail env_err(".zero/factory.yaml browser.extract must be a non-empty JSON object of {\"field\":\"selector\"}")
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(s).view_of())
+    let kind = cur.kind() catch {
+        e => fail env_err(".zero/factory.yaml browser.extract invalid JSON: ${e.format()}"),
+    }
+    if kind != .Object {
+        fail env_err(".zero/factory.yaml browser.extract must be a JSON object")
+    }
+    let count: u64 = 0
+    loop {
+        let fopt = cur.next_field() catch {
+            e => fail env_err(".zero/factory.yaml browser.extract invalid field: ${e.format()}"),
+        }
+        let .Some(field) = fopt else { break }
+        let key = std.text.from_utf8_slice(field.key_raw) catch {
+            Malformed { .. } => fail env_err(".zero/factory.yaml browser.extract key is not valid UTF-8"),
+        }
+        if key.trim().is_empty() {
+            fail env_err(".zero/factory.yaml browser.extract keys must be non-empty strings")
+        }
+        let vstr = field.value.as_str() catch {
+            _ => fail env_err(".zero/factory.yaml browser.extract['$key'] must be a string selector"),
+        }
+        if vstr.trim().is_empty() {
+            fail env_err(".zero/factory.yaml browser.extract['$key'] must be a non-empty selector")
+        }
+        count += 1
+    }
+    if count == 0 {
+        fail env_err(".zero/factory.yaml browser.extract must contain at least one field")
+    }
+    let checker = std.json.Cursor.new(std.bytes.of_str(s).view_of())
+    checker.skip_value() catch {
+        e => fail env_err(".zero/factory.yaml browser.extract invalid JSON: ${e.format()}"),
+    }
+    if !checker.at_end() {
+        fail env_err(".zero/factory.yaml browser.extract has trailing content after JSON object")
+    }
+    s.clone()
+}
+
+pub fn is_valid_json_document(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() {
+        return false
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(s).view_of())
+    let res = try {
+        cur.skip_value()?
+        cur.at_end()
+    }
+    match res {
+        .Ok(at_end) => at_end,
+        .Err(_) => false,
+    }
 }
 
 pub fn format_retro(

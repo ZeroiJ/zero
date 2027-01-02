@@ -13,38 +13,6 @@ pub const ROUTE_TASK_RETRY: u32 = 10
 
 pub const MAX_API_EVENTS: u64 = 50
 
-/// Accept only loopback Host headers (`127.0.0.1`, `localhost`, `[::1]`, with optional `:port`).
-pub fn is_loopback_host(raw_host: str) -> bool {
-    let h = std.text.ascii_lower_str(raw_host.trim())
-    if h.is_empty() {
-        return false
-    }
-    if h.starts_with("[::1]") {
-        let rest = h[5..h.len()]
-        return rest.is_empty() || is_valid_host_port(rest)
-    }
-    if h.starts_with("127.0.0.1") {
-        let rest = h[9..h.len()]
-        return rest.is_empty() || is_valid_host_port(rest)
-    }
-    if h.starts_with("localhost") {
-        let rest = h[9..h.len()]
-        return rest.is_empty() || is_valid_host_port(rest)
-    }
-    false
-}
-
-fn is_valid_host_port(rest: str) -> bool {
-    if !rest.starts_with(":") || rest.len() < 2 {
-        return false
-    }
-    let port_str = rest[1..rest.len()]
-    let p = std.num.parse_u64(port_str) catch {
-        Malformed { .. } | std.Overflow { .. } => return false,
-    }
-    p > 0 && p <= 65535
-}
-
 pub fn json_err_response(status: u16, msg: str) -> http.Response {
     http.Response.text(status, "{\"error\":${json_escape(msg)}}").with_content_type("application/json")
 }

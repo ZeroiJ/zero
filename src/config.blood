@@ -137,11 +137,97 @@ pub fn parse_factory_yaml(content: str) -> FactoryConfig fails { ZeroError } {
         },
         .None => default_workers(),
     }
+    let browser: Option<BrowserConfig> = match doc.get(root, "browser") {
+        .Some(bnode) => .Some(parse_browser_config(doc, bnode)?),
+        .None => .None,
+    }
     FactoryConfig {
         version: version,
         verify: verify,
         max_attempts: max_attempts,
         workers: workers,
+        browser: browser,
+    }
+}
+
+fn parse_browser_config(doc: yaml.Doc, bnode: yaml.NodeId) -> BrowserConfig fails { ZeroError } {
+    if doc.kind(bnode) != .Map {
+        fail env_err(".zero/factory.yaml 'browser' must be a mapping")
+    }
+    let url = ""
+    let wait_for = ""
+    let screenshot = true
+    let extract = ""
+    let saw_url = false
+    let saw_wait = false
+    let saw_shot = false
+    let saw_extract = false
+    loop (cur: Option<yaml.NodeId> = doc.first_child(bnode)) {
+        let .Some(knode) = cur else { break }
+        let key = match doc.as_str(knode) {
+            .Some(k) if !k.trim().is_empty() => k.trim(),
+            _ => fail env_err(".zero/factory.yaml browser keys must be non-empty strings"),
+        }
+        let .Some(vnode) = doc.next_child(bnode, knode) else {
+            fail env_err(".zero/factory.yaml browser.'$key' missing value")
+        }
+        match key {
+            "url" => {
+                if saw_url { fail env_err(".zero/factory.yaml duplicate browser.url") }
+                saw_url = true
+                match doc.as_str(vnode) {
+                    .Some(s) => { url = validate_browser_url(s)? },
+                    .None => fail env_err(".zero/factory.yaml browser.url must be a string"),
+                }
+            },
+            "wait_for" => {
+                if saw_wait { fail env_err(".zero/factory.yaml duplicate browser.wait_for") }
+                saw_wait = true
+                match doc.as_str(vnode) {
+                    .Some(s) => {
+                        let t = s.trim()
+                        if t.is_empty() {
+                            fail env_err(".zero/factory.yaml browser.wait_for must be non-empty")
+                        }
+                        if t.len() > MAX_WAIT_FOR_BYTES {
+                            fail env_err(".zero/factory.yaml browser.wait_for exceeds $MAX_WAIT_FOR_BYTES bytes")
+                        }
+                        wait_for = t.clone()
+                    },
+                    .None => fail env_err(".zero/factory.yaml browser.wait_for must be a string"),
+                }
+            },
+            "screenshot" => {
+                if saw_shot { fail env_err(".zero/factory.yaml duplicate browser.screenshot") }
+                saw_shot = true
+                match doc.as_bool(vnode) {
+                    .Some(b) => { screenshot = b },
+                    .None => fail env_err(".zero/factory.yaml browser.screenshot must be a boolean"),
+                }
+            },
+            "extract" => {
+                if saw_extract { fail env_err(".zero/factory.yaml duplicate browser.extract") }
+                saw_extract = true
+                match doc.as_str(vnode) {
+                    .Some(s) => { extract = validate_browser_extract(s)? },
+                    .None => fail env_err(".zero/factory.yaml browser.extract must be a JSON string"),
+                }
+            },
+            _ => fail env_err(".zero/factory.yaml unknown browser key '$key'"),
+        }
+        continue(doc.next_child(bnode, vnode))
+    }
+    if !saw_url {
+        fail env_err(".zero/factory.yaml browser.url is required")
+    }
+    if !screenshot && extract.is_empty() {
+        fail env_err(".zero/factory.yaml browser block must enable screenshot or provide extract")
+    }
+    BrowserConfig {
+        url: url,
+        wait_for: wait_for,
+        screenshot: screenshot,
+        extract: extract,
     }
 }
 
