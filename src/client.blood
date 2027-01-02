@@ -160,6 +160,29 @@ pub fn client_retry_via_daemon(
     client_poll_task(cfg, task_id)?
 }
 
+pub fn client_rework_via_daemon(
+    cfg: ZeroConfig,
+    task_id: str,
+    note: str,
+    detach: bool,
+) -> RunSummary needs { http.Client, std.sys.Clock } fails { ZeroError } {
+    let body = "{\"note\":${json_escape(note)}}"
+    let (status, resp_text) = api_post_json(cfg, "/api/tasks/$task_id/rework", body)?
+    if status < 200 || status >= 300 {
+        let code: u8 = if status >= 400 && status < 500 { EXIT_ENV_ERROR } else { EXIT_FAILED }
+        fail ZeroError { code: code, msg: api_extract_error(resp_text) }
+    }
+    if detach {
+        return RunSummary {
+            exit_code: EXIT_OK,
+            task_id: task_id.clone(),
+            status: "queued",
+            message: "task: $task_id\nstatus: queued",
+        }
+    }
+    client_poll_task(cfg, task_id)?
+}
+
 pub fn client_action_via_daemon(
     cfg: ZeroConfig,
     path: str,

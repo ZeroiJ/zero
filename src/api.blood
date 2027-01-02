@@ -10,6 +10,8 @@ pub const ROUTE_TASK_APPROVE: u32 = 7
 pub const ROUTE_TASK_REJECT: u32 = 8
 pub const ROUTE_TASK_CANCEL: u32 = 9
 pub const ROUTE_TASK_RETRY: u32 = 10
+pub const ROUTE_INBOX: u32 = 11
+pub const ROUTE_TASK_REWORK: u32 = 12
 
 pub const MAX_API_EVENTS: u64 = 50
 
@@ -29,6 +31,7 @@ fn map_zero_err_status(err: ZeroError) -> u16 {
     if m.contains("expected 'review_ready'")
         || m.contains("expected 'failed'")
         || m.contains("not in state 'failed'")
+        || m.contains("not in state 'review_ready'")
         || m.contains("already terminal")
         || m.contains("uncommitted changes")
         || m.contains("moved from")
@@ -149,8 +152,33 @@ fn parse_reject_body(body: [u8]) -> bool fails { ZeroError } {
     }
 }
 
+fn parse_rework_body(body: [u8]) -> str fails { ZeroError } {
+    let text = std.text.from_utf8_slice(body) catch {
+        Malformed { .. } => fail env_err("request body must be valid UTF-8 JSON"),
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") {
+        fail env_err("request body must be a JSON object")
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let kind = cur.kind() catch {
+        e => fail env_err("invalid JSON: ${e.format()}"),
+    }
+    if kind != .Object {
+        fail env_err("request body must be a JSON object")
+    }
+    let note_node = cur.field("note") catch {
+        _ => fail env_err("missing required field 'note'"),
+    }
+    let raw_note = note_node.as_str() catch {
+        _ => fail env_err("field 'note' must be a string"),
+    }
+    validate_rework_note(raw_note)?
+}
+
 pub fn register_api_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/api/health", ROUTE_HEALTH)?
+    b.add(.Get, "/api/inbox", ROUTE_INBOX)?
     b.add(.Get, "/api/tasks", ROUTE_TASKS_LIST)?
     b.add(.Post, "/api/tasks", ROUTE_TASK_CREATE)?
     b.add(.Get, "/api/tasks/{id}", ROUTE_TASK_GET)?
@@ -160,6 +188,7 @@ pub fn register_api_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(.Post, "/api/tasks/{id}/reject", ROUTE_TASK_REJECT)?
     b.add(.Post, "/api/tasks/{id}/cancel", ROUTE_TASK_CANCEL)?
     b.add(.Post, "/api/tasks/{id}/retry", ROUTE_TASK_RETRY)?
+    b.add(.Post, "/api/tasks/{id}/rework", ROUTE_TASK_REWORK)?
 }
 
 pub service ZeroApiCtx {
@@ -205,6 +234,10 @@ pub fn handle_api_request(
     let store = Store.open(db_path) catch { e => return zero_err_response(e) }
     defer store.close()
 
+    if rid == ROUTE_INBOX {
+        let tasks = store.list_inbox_tasks() catch { e => return zero_err_response(e) }
+        return json_ok_raw(200, tasks_list_json(tasks))
+    }
     if rid == ROUTE_TASKS_LIST {
         let tasks = store.list_tasks() catch { e => return zero_err_response(e) }
         return json_ok_raw(200, tasks_list_json(tasks))
@@ -265,6 +298,13 @@ pub fn handle_api_request(
         }
         return json_ok_raw(200, "{\"id\":${json_escape(sub.task_id)},\"status\":${json_escape(sub.status)}}")
     }
+    if rid == ROUTE_TASK_REWORK {
+        let note = parse_rework_body(body) catch { e => return zero_err_response(e) }
+        let sub = rework_task_unlocked(mut store, zero_cfg.data_dir, tid, note) catch {
+            e => return zero_err_response(e),
+        }
+        return json_ok_raw(200, "{\"id\":${json_escape(sub.task_id)},\"status\":${json_escape(sub.status)}}")
+    }
     json_err_response(404, "not found")
 }
 
@@ -277,6 +317,7 @@ pub layer ZeroApp: http.App needs { ZeroApiCtx, std.sys.Host } {
         let resp = handle_api_request(req, cfg)
         if (req.route_id() == ROUTE_TASK_CREATE && resp.status == 201)
             || (req.route_id() == ROUTE_TASK_RETRY && resp.status == 200)
+            || (req.route_id() == ROUTE_TASK_REWORK && resp.status == 200)
         {
             ZeroApiCtx.notify_worker()
         }

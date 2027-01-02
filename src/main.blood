@@ -9,7 +9,10 @@ commands:
   run [--detach] <repo> <prompt>
                             Run a task in an isolated worktree (routes through daemon if running)
   retry [--detach] <id>     Requeue and re-run a failed task, reusing its worktree and branch
+  rework [--detach] <id> --note "<text>"
+                            Requeue a review_ready task with human feedback, reusing its worktree
   promote <file>            Merge proposed lessons into AGENTS.md or SKILL.md inside markers
+  inbox                     List actionable tasks (review_ready, failed, blocked)
   status [<id>]             Show task status (or list all tasks)
   list                      List all tasks
   diff <id>                 Print diff.patch for a task
@@ -104,6 +107,90 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client, std.tas
                 .Ok(sum) => {
                     write_out("${sum.message}\n")
                     sum.exit_code
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    e.code
+                },
+            }
+        },
+        "rework" => {
+            let detach = args.len() >= 2 && args[1] == "--detach"
+            let id_idx: u64 = if detach { 2 } else { 1 }
+            let note_raw = ""
+            let valid_usage = false
+            if args.len() == id_idx + 3 && args[id_idx + 1] == "--note" {
+                note_raw = args[id_idx + 2].clone()
+                valid_usage = true
+            } else if args.len() == id_idx + 2 && args[id_idx + 1].starts_with("--note=") {
+                let flag = args[id_idx + 1]
+                note_raw = flag[7..flag.len()].clone()
+                valid_usage = true
+            }
+            if !valid_usage {
+                std.sys.Stdio.eprintln("usage: zero rework [--detach] <id> --note \"<text>\"")
+                return EXIT_ENV_ERROR
+            }
+            let tid = args[id_idx]
+            let note = match try validate_rework_note(note_raw) {
+                .Ok(n) => n,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    return e.code
+                },
+            }
+            match try load_zero_config() {
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    return e.code
+                },
+                .Ok(cfg) => {
+                    match try probe_daemon(cfg) {
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("error: ${e.msg}")
+                            return e.code
+                        },
+                        .Ok(true) => {
+                            match try client_rework_via_daemon(cfg, tid, note, detach) {
+                                .Ok(sum) => {
+                                    write_out("${sum.message}\n")
+                                    return sum.exit_code
+                                },
+                                .Err(e) => {
+                                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                                    return e.code
+                                },
+                            }
+                        },
+                        .Ok(false) => {
+                            if detach {
+                                std.sys.Stdio.eprintln("error: --detach requires a running zero daemon")
+                                return EXIT_ENV_ERROR
+                            }
+                        },
+                    }
+                },
+            }
+            match try rework_task(tid, note) {
+                .Ok(sum) => {
+                    write_out("${sum.message}\n")
+                    sum.exit_code
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    e.code
+                },
+            }
+        },
+        "inbox" => {
+            if args.len() != 1 {
+                std.sys.Stdio.eprintln("usage: zero inbox")
+                return EXIT_ENV_ERROR
+            }
+            match try show_inbox() {
+                .Ok(s) => {
+                    write_out(s)
+                    EXIT_OK
                 },
                 .Err(e) => {
                     std.sys.Stdio.eprintln("error: ${e.msg}")
