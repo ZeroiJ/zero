@@ -17,6 +17,10 @@ pub const DEFAULT_WORKER_TIMEOUT_SEC: u64 = 900
 pub const DEFAULT_TASK_TIMEOUT_SEC: u64 = 1800
 pub const DEFAULT_API_PORT: u16 = 7777
 pub const MAX_API_BODY_BYTES: u64 = 65536
+pub const NTFY_CONNECT_TIMEOUT_MS: u64 = 3000
+pub const NTFY_TOTAL_TIMEOUT_MS: u64 = 5000
+pub const LESSON_MARKER_START: str = "<!-- zero:lessons:start -->"
+pub const LESSON_MARKER_END: str = "<!-- zero:lessons:end -->"
 pub const BACKOFF_BASE_MS: i64 = 60000
 pub const BACKOFF_MAX_MS: i64 = 1800000
 pub const AUTH_BLOCK_MS: i64 = 3600000
@@ -258,6 +262,8 @@ pub struct ZeroConfig {
     pub agy_model: str,
     pub api_port: u16,
     pub api_token: std.Redacted<str>,
+    pub ntfy_url: str,
+    pub ntfy_topic: std.Redacted<str>,
 }
 
 pub struct WorkerResult {
@@ -538,7 +544,8 @@ pub fn format_feedback_block(gate_output: str) -> str {
 }
 
 pub fn normalize_lesson(s: str) -> str {
-    let lower = std.text.ascii_lower_str(s.trim())
+    let spaced = s.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    let lower = std.text.ascii_lower_str(spaced.trim())
     let parts = lower.split(" ")
     let kept = Vec.new<str>()
     for p in parts {
@@ -548,6 +555,88 @@ pub fn normalize_lesson(s: str) -> str {
         }
     }
     std.text.join(kept, " ")
+}
+
+pub fn validate_promote_target(file_arg: str) -> str fails { ZeroError } {
+    if file_arg == "AGENTS.md" || file_arg == "SKILL.md" {
+        return file_arg.clone()
+    }
+    fail env_err("promote accepts only AGENTS.md or SKILL.md (got '$file_arg')")
+}
+
+pub fn build_proposed_lessons_md(lessons: Vec<str>, target_content: str) -> str {
+    let target_norm = normalize_lesson(target_content)
+    let lines = Vec.new<str>()
+    for lesson in lessons {
+        let trimmed = lesson.trim()
+        let norm = normalize_lesson(trimmed)
+        if !norm.is_empty() && !target_norm.contains(norm) {
+            lines.push("- $trimmed")
+        }
+    }
+    if lines.is_empty() {
+        return ""
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+pub fn merge_lesson_markers(existing: str, proposal: str) -> str fails { ZeroError } {
+    let clean = proposal.trim()
+    if clean.is_empty() {
+        fail env_err("proposed lessons file is empty")
+    }
+    let block = "$LESSON_MARKER_START\n$clean\n$LESSON_MARKER_END\n"
+    let start_opt: Option<u64> = try existing.find(LESSON_MARKER_START)
+    match start_opt {
+        .Some(start_idx) => {
+            let after_start = start_idx + LESSON_MARKER_START.len()
+            let end_idx = existing.find_from(LESSON_MARKER_END, after_start) catch {
+                NotFound { .. } => fail env_err("unmatched $LESSON_MARKER_START in target file"),
+            }
+            let replace_end_raw = end_idx + LESSON_MARKER_END.len()
+            let replace_end = if replace_end_raw < existing.len() && existing.byte(replace_end_raw) == '\n' {
+                replace_end_raw + 1
+            } else {
+                replace_end_raw
+            }
+            let out = existing[0..start_idx].clone()
+            out.push(block)
+            out.push(existing[replace_end..existing.len()])
+            out
+        },
+        .None => {
+            if (try existing.find(LESSON_MARKER_END)).is_ok() {
+                fail env_err("unmatched $LESSON_MARKER_END in target file")
+            }
+            if existing.is_empty() {
+                return block
+            }
+            let out = existing.clone()
+            if !out.ends_with("\n") {
+                out.push("\n")
+            }
+            if !out.ends_with("\n\n") {
+                out.push("\n")
+            }
+            out.push(block)
+            out
+        },
+    }
+}
+
+pub fn short_task_id(task_id: str) -> str {
+    if task_id.len() >= 8 { task_id[0..8].clone() } else { task_id.clone() }
+}
+
+pub fn format_ntfy_message(task_id: str, status: str, repo_name: str) -> str {
+    "zero: task ${short_task_id(task_id)} $status ($repo_name)"
+}
+
+pub fn scrub_secret(text: str, secret: str) -> str {
+    if secret.is_empty() {
+        return text.clone()
+    }
+    text.replace(secret, "<REDACTED>")
 }
 
 pub fn format_retro(

@@ -190,6 +190,53 @@ pub fn parse_api_port_str(s: str) -> u16 fails { ZeroError } {
     p.to_u16()
 }
 
+pub fn validate_ntfy_url(raw: str) -> str fails { ZeroError } {
+    let u = raw.trim()
+    loop (s: str = u.clone()) {
+        if s.ends_with("/") {
+            continue(s[0..s.len() - 1].clone())
+        }
+        let scheme_len: u64 = if s.starts_with("https://") {
+            8
+        } else if s.starts_with("http://") {
+            7
+        } else {
+            fail env_err("config.yaml ntfy.url must start with http:// or https://")
+        }
+        let rest = s[scheme_len..s.len()]
+        if rest.is_empty() {
+            fail env_err("config.yaml ntfy.url must include a host")
+        }
+        let bs = std.bytes.of_str(rest)
+        for ch in bs.view_of() {
+            if ch <= ' ' || ch == '?' || ch == '#' {
+                fail env_err("config.yaml ntfy.url contains invalid character")
+            }
+        }
+        let host_end = rest.find("/") catch { NotFound { .. } => rest.len() }
+        if host_end == 0 {
+            fail env_err("config.yaml ntfy.url must include a host")
+        }
+        return s
+    }
+}
+
+pub fn validate_ntfy_topic(raw: str) -> str fails { ZeroError } {
+    let t = raw.trim()
+    if t.is_empty() {
+        fail env_err("config.yaml ntfy.topic must be non-empty")
+    }
+    let bs = std.bytes.of_str(t)
+    for ch in bs.view_of() {
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'
+        if !ok {
+            // Never echo the topic secret in error output.
+            fail env_err("config.yaml ntfy.topic must match [A-Za-z0-9_-]+")
+        }
+    }
+    t.clone()
+}
+
 pub fn parse_zero_config(content: str, fallback_data_dir: str) -> ZeroConfig fails { ZeroError } {
     let doc = yaml.Doc.parse(std.bytes.of_str(content).view_of()) catch {
         e => fail env_err("invalid ~/.config/zero/config.yaml: $e")
@@ -204,6 +251,8 @@ pub fn parse_zero_config(content: str, fallback_data_dir: str) -> ZeroConfig fai
             agy_model: "",
             api_port: DEFAULT_API_PORT,
             api_token: std.Redacted.new(""),
+            ntfy_url: "",
+            ntfy_topic: std.Redacted.new(""),
         }
     }
     if doc.kind(root) != .Map {
@@ -274,6 +323,29 @@ pub fn parse_zero_config(content: str, fallback_data_dir: str) -> ZeroConfig fai
             }
         }
     }
+    let ntfy_url = ""
+    let ntfy_topic_raw = ""
+    if doc.get(root, "ntfy") is .Some(ntfy_node) {
+        if doc.kind(ntfy_node) != .Map {
+            fail env_err("config.yaml 'ntfy' must be a mapping")
+        }
+        let u_raw = match doc.get(ntfy_node, "url") {
+            .Some(unode) => match doc.as_str(unode) {
+                .Some(s) if !s.trim().is_empty() => s,
+                _ => fail env_err("config.yaml ntfy.url must be a non-empty string"),
+            },
+            .None => fail env_err("config.yaml ntfy.url is required when ntfy section is set"),
+        }
+        let t_raw = match doc.get(ntfy_node, "topic") {
+            .Some(tnode) => match doc.as_str(tnode) {
+                .Some(s) if !s.trim().is_empty() => s,
+                _ => fail env_err("config.yaml ntfy.topic must be a non-empty string"),
+            },
+            .None => fail env_err("config.yaml ntfy.topic is required when ntfy section is set"),
+        }
+        ntfy_url = validate_ntfy_url(u_raw)?
+        ntfy_topic_raw = validate_ntfy_topic(t_raw)?
+    }
     ZeroConfig {
         data_dir: data_dir.clone(),
         default_workers: workers,
@@ -283,6 +355,8 @@ pub fn parse_zero_config(content: str, fallback_data_dir: str) -> ZeroConfig fai
         agy_model: agy_model.clone(),
         api_port: api_port,
         api_token: std.Redacted.new(api_token_raw),
+        ntfy_url: ntfy_url,
+        ntfy_topic: std.Redacted.new(ntfy_topic_raw),
     }
 }
 
@@ -312,6 +386,8 @@ pub fn apply_zero_env_overrides(cfg: ZeroConfig) -> ZeroConfig needs { std.sys.E
         agy_model: cfg.agy_model.clone(),
         api_port: api_port,
         api_token: api_token,
+        ntfy_url: cfg.ntfy_url.clone(),
+        ntfy_topic: std.Redacted.new(cfg.ntfy_topic.expose().to_owned()),
     }
 }
 
@@ -331,6 +407,8 @@ pub fn load_zero_config() -> ZeroConfig needs { std.sys.Env, std.sys.Fs } fails 
             agy_model: "",
             api_port: DEFAULT_API_PORT,
             api_token: std.Redacted.new(""),
+            ntfy_url: "",
+            ntfy_topic: std.Redacted.new(""),
         }
     } else {
         let text = std.sys.Fs.read_text(path) catch {

@@ -625,6 +625,65 @@ pub fn Store.record_provider_failure(
     next
 }
 
+pub fn Store.retry_failed_task(mut s: Store, id: str, ts_ms: i64) needs { std.sys.Fs } fails { ZeroError } {
+    let cur = match s.get_task(id)? {
+        .Some(t) => t,
+        .None => fail env_err("task not found: $id"),
+    }
+    if cur.status != "failed" {
+        fail env_err("task $id is in state '${cur.status}', expected 'failed'")
+    }
+    let _ = s.db.transaction_immediate() { tx =>
+        let chk = Vec.new<bsqlite.OwnedVal>()
+        chk.push(bsqlite.OwnedVal.text(id))
+        let rows = tx.query_params("SELECT status FROM tasks WHERE id = ?;", chk.view_of())?
+        let status_now = match rows.get(0) {
+            .Some(r) => val_str(r, 0).clone(),
+            .None => "",
+        }
+        if status_now != "failed" {
+            // Re-checked inside IMMEDIATE tx to avoid racing another retry/state change.
+            fail bsqlite.Error.Constraint
+        }
+        let up = Vec.new<bsqlite.OwnedVal>()
+        up.push(bsqlite.OwnedVal.Int(ts_ms))
+        up.push(bsqlite.OwnedVal.text(id))
+        let _ = tx.exec_params(
+            "UPDATE tasks SET status = 'queued', attempt = 0, cancel_requested = 0, active_pid = 0, blocked_until_ms = 0, finished_at_ms = NULL, error = '', updated_at_ms = ? WHERE id = ?;",
+            up.view_of(),
+        )?
+        let ep = Vec.new<bsqlite.OwnedVal>()
+        ep.push(bsqlite.OwnedVal.text(id))
+        ep.push(bsqlite.OwnedVal.Int(ts_ms))
+        ep.push(bsqlite.OwnedVal.text("retried"))
+        ep.push(bsqlite.OwnedVal.text("{\"from\":\"failed\",\"status\":\"queued\"}"))
+        let _ = tx.exec_params(
+            "INSERT INTO task_events(task_id, ts_ms, kind, data_json) VALUES (?, ?, ?, ?);",
+            ep.view_of(),
+        )?
+        ()
+    } catch {
+        bsqlite.Error.Constraint => fail env_err("task $id is not in state 'failed'"),
+        e => fail db_err("retry_failed_task", e),
+    }
+}
+
+pub fn Store.list_lessons_for_repo(mut s: Store, repo: str) -> Vec<str> needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(repo))
+    let rs = s.db.query_params(
+        "SELECT text FROM lessons WHERE repo = ? ORDER BY created_at_ms ASC;",
+        p.view_of(),
+    ) catch { e => fail db_err("list_lessons_for_repo", e) }
+    let out = Vec.new<str>()
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            out.push(val_str(row, 0).clone())
+        }
+    }
+    out
+}
+
 /// Insert a lesson if its normalized hash is new; returns true if inserted.
 pub fn Store.insert_lesson_if_new(
     mut s: Store,

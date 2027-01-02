@@ -13,6 +13,10 @@ pub fn repo_lessons_path(data_dir: str, repo_hash: str) -> str {
     std.path.join(std.path.join(std.path.join(data_dir, "repos"), repo_hash), "lessons.md")
 }
 
+pub fn repo_proposed_path(data_dir: str, repo_hash: str, file_name: str) -> str {
+    std.path.join(std.path.join(std.path.join(std.path.join(data_dir, "repos"), repo_hash), "proposed"), file_name)
+}
+
 pub fn git_run(repo_cwd: str, args: Vec<str>) -> SubprocResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
     run_proc("git", args, repo_cwd, .None, 120, "", false)?
 }
@@ -36,7 +40,9 @@ pub fn resolve_repo_root(repo_arg: str) -> str needs { std.sys.Fs, std.sys.Proce
     let args = Vec.new<str>()
     args.push("rev-parse")
     args.push("--show-toplevel")
-    let out = git_checked(resolved, args, "rev-parse --show-toplevel")?
+    let out = git_checked(resolved, args, "rev-parse --show-toplevel") catch {
+        e => fail env_err(e.msg),
+    }
     let top = out.trim()
     if top.is_empty() {
         fail env_err("not a git repository: $resolved")
