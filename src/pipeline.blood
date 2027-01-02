@@ -246,6 +246,175 @@ fn run_gate(
     (true, "", "", "")
 }
 
+fn remove_file_if_exists(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+        let _ = std.sys.Fs.remove(path) catch {
+            e => std.sys.Stdio.eprintln("warn: could not remove stale artifact ${e.path}"),
+        }
+    }
+}
+
+fn write_browser_md(
+    artifacts_dir: str,
+    bcfg: BrowserConfig,
+    passed: bool,
+    steps_md: str,
+    fail_step: str,
+    fail_detail: str,
+) needs { std.sys.Fs } fails { ZeroError } {
+    let wait_label = if bcfg.wait_for.is_empty() { "none" } else { bcfg.wait_for }
+    let shot_label = if bcfg.screenshot { "ui.png" } else { "skipped" }
+    let ext_label = if !bcfg.extract.is_empty() { "ui.json" } else { "skipped" }
+    let out = "# Zero Browser Evidence\n\n- URL: ${bcfg.url}\n- Wait for: $wait_label\n- Result: ${if passed { "pass" } else { "fail" }}\n- Screenshot: $shot_label\n- Extract: $ext_label\n\n## Steps\n\n"
+    if steps_md.is_empty() {
+        out.push("- (no capture commands executed)\n")
+    } else {
+        out.push(steps_md)
+    }
+    if !passed {
+        out.push("\n## Error\n\n- Failing step: $fail_step\n- Detail: ${tail_bytes_utf8(fail_detail.trim(), MAX_STDERR_TAIL_BYTES)}\n")
+    }
+    write_text_checked(std.path.join(artifacts_dir, "ui.md"), out)?
+}
+
+fn record_browser_error(
+    mut store: Store,
+    task_id: str,
+    step: str,
+    detail: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { ZeroError } {
+    let tail = tail_bytes_utf8(detail.trim(), MAX_STDERR_TAIL_BYTES)
+    store.append_event(
+        task_id,
+        "browser_error",
+        "{\"step\":${json_escape(step)},\"error\":${json_escape(tail)}}",
+        now_ms(),
+    )?
+}
+
+/// Capture optional browser evidence on the trusted host after verify commands pass.
+/// Writes artifacts only under `artifacts_dir` (never the worktree). Returns `(passed, step, full_err, sig)`.
+fn run_browser_evidence(
+    mut store: Store,
+    task_id: str,
+    artifacts_dir: str,
+    wenv: WorkerEnv,
+    bcfg: BrowserConfig,
+) -> (bool, str, str, str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    let steps_md = ""
+    let .Some(bb_path) = resolve_blood_browser_env(wenv) else {
+        let msg = "blood-browser binary not found (install on PATH or set ZERO_BLOOD_BROWSER_BIN)"
+        record_browser_error(mut store, task_id, "browser", msg)?
+        write_browser_md(artifacts_dir, bcfg, false, steps_md, "browser", msg)?
+        return (false, "browser", msg.clone(), msg)
+    }
+
+    if bcfg.screenshot {
+        let png_path = std.path.join(artifacts_dir, "ui.png")
+        remove_file_if_exists(png_path)
+        let args = Vec.new<str>()
+        args.push("screenshot")
+        args.push(bcfg.url.clone())
+        args.push("-o")
+        args.push(png_path.clone())
+        if !bcfg.wait_for.is_empty() {
+            args.push("--wait-for")
+            args.push(bcfg.wait_for.clone())
+        }
+        let cmd_desc = "$bb_path ${std.text.join(args, " ")}"
+        store.append_event(
+            task_id,
+            "intent",
+            "{\"action\":\"browser\",\"step\":\"screenshot\",\"url\":${json_escape(bcfg.url)}}",
+            now_ms(),
+        )?
+        let res = run_proc(bb_path, args, artifacts_dir, .None, DEFAULT_BROWSER_TIMEOUT_SEC, "", false) catch {
+            e => {
+                let msg = "failed to launch blood-browser screenshot: ${e.msg}"
+                steps_md.push("- screenshot: launch_error\n")
+                record_browser_error(mut store, task_id, "screenshot", msg)?
+                write_browser_md(artifacts_dir, bcfg, false, steps_md, "screenshot", msg)?
+                return (false, "browser_screenshot", msg.clone(), msg)
+            },
+        }
+        record_cmd_event(mut store, task_id, "browser_result", cmd_desc, res)?
+        steps_md.push("- screenshot: exit=${res.exit_code} timed_out=${if res.timed_out { "true" } else { "false" }} duration_ms=${res.duration_ms}\n")
+        if res.timed_out || res.exit_code != 0 {
+            let reason = if res.timed_out { "timed out after ${DEFAULT_BROWSER_TIMEOUT_SEC}s" } else { "exit ${res.exit_code}" }
+            let detail = tail_bytes_utf8(if res.stderr.trim().is_empty() { res.stdout.trim() } else { res.stderr.trim() }, MAX_STDERR_TAIL_BYTES)
+            let msg = "browser screenshot failed ($reason)\n$detail"
+            record_browser_error(mut store, task_id, "screenshot", msg)?
+            write_browser_md(artifacts_dir, bcfg, false, steps_md, "screenshot", msg)?
+            return (false, "browser_screenshot", msg, tail_bytes_utf8(msg, 400))
+        }
+        let png_len: u64 = if (std.sys.Fs.exists(png_path) catch { std.sys.IoError { .. } => false }) {
+            match try std.sys.Fs.read(png_path) {
+                .Ok(bytes) => bytes.len(),
+                .Err(_) => 0,
+            }
+        } else {
+            0
+        }
+        if png_len == 0 {
+            let msg = "browser screenshot did not produce a non-empty ui.png"
+            record_browser_error(mut store, task_id, "screenshot", msg)?
+            write_browser_md(artifacts_dir, bcfg, false, steps_md, "screenshot", msg)?
+            return (false, "browser_screenshot", msg.clone(), msg)
+        }
+    }
+
+    if !bcfg.extract.is_empty() {
+        let json_path = std.path.join(artifacts_dir, "ui.json")
+        remove_file_if_exists(json_path)
+        let args = Vec.new<str>()
+        args.push("extract")
+        args.push(bcfg.url.clone())
+        args.push("--spec")
+        args.push(bcfg.extract.clone())
+        if !bcfg.wait_for.is_empty() {
+            args.push("--wait-for")
+            args.push(bcfg.wait_for.clone())
+        }
+        let cmd_desc = "$bb_path ${std.text.join(args, " ")}"
+        store.append_event(
+            task_id,
+            "intent",
+            "{\"action\":\"browser\",\"step\":\"extract\",\"url\":${json_escape(bcfg.url)}}",
+            now_ms(),
+        )?
+        let res = run_proc(bb_path, args, artifacts_dir, .None, DEFAULT_BROWSER_TIMEOUT_SEC, "", false) catch {
+            e => {
+                let msg = "failed to launch blood-browser extract: ${e.msg}"
+                steps_md.push("- extract: launch_error\n")
+                record_browser_error(mut store, task_id, "extract", msg)?
+                write_browser_md(artifacts_dir, bcfg, false, steps_md, "extract", msg)?
+                return (false, "browser_extract", msg.clone(), msg)
+            },
+        }
+        record_cmd_event(mut store, task_id, "browser_result", cmd_desc, res)?
+        steps_md.push("- extract: exit=${res.exit_code} timed_out=${if res.timed_out { "true" } else { "false" }} duration_ms=${res.duration_ms}\n")
+        if res.timed_out || res.exit_code != 0 {
+            let reason = if res.timed_out { "timed out after ${DEFAULT_BROWSER_TIMEOUT_SEC}s" } else { "exit ${res.exit_code}" }
+            let detail = tail_bytes_utf8(if res.stderr.trim().is_empty() { res.stdout.trim() } else { res.stderr.trim() }, MAX_STDERR_TAIL_BYTES)
+            let msg = "browser extract failed ($reason)\n$detail"
+            record_browser_error(mut store, task_id, "extract", msg)?
+            write_browser_md(artifacts_dir, bcfg, false, steps_md, "extract", msg)?
+            return (false, "browser_extract", msg, tail_bytes_utf8(msg, 400))
+        }
+        let trimmed = res.stdout.trim()
+        if !is_valid_json_document(trimmed) {
+            let msg = "browser extract did not produce valid non-empty JSON"
+            record_browser_error(mut store, task_id, "extract", msg)?
+            write_browser_md(artifacts_dir, bcfg, false, steps_md, "extract", msg)?
+            return (false, "browser_extract", msg.clone(), msg)
+        }
+        write_text_checked(json_path, "$trimmed\n")?
+    }
+
+    write_browser_md(artifacts_dir, bcfg, true, steps_md, "", "")?
+    (true, "", "", "")
+}
+
 fn boot_recover(mut store: Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { ZeroError } {
     let entries = store.recover_interrupted(now_ms())?
     for entry in entries {
@@ -799,7 +968,15 @@ pub fn execute_queued_task(
 
         store.transition(task_id, .Verifying, "verify_start", "{\"attempt\":$attempt}", "", now_ms())?
         cur_state = .Verifying
-        let (passed, fail_name, fail_out, fail_sig) = run_gate(mut store, task_id, worktree, artifacts_dir, attempt, factory.verify)?
+        let (verify_passed, v_fail_name, v_fail_out, v_fail_sig) = run_gate(mut store, task_id, worktree, artifacts_dir, attempt, factory.verify)?
+        let (passed, fail_name, fail_out, fail_sig) = if verify_passed {
+            match factory.browser {
+                .Some(bcfg) => run_browser_evidence(mut store, task_id, artifacts_dir, wenv, bcfg)?,
+                .None => (true, "", "", ""),
+            }
+        } else {
+            (false, v_fail_name, v_fail_out, v_fail_sig)
+        }
 
         if passed {
             let ds = write_diff_patch(worktree, base_commit, std.path.join(artifacts_dir, "diff.patch"))?
