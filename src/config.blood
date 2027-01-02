@@ -14,6 +14,86 @@ retry:
 workers: [opencode, agy]
 """
 
+fn build_factory_yaml(verify_steps: Vec<(str, str)>) -> str {
+    let out = "version: 1\nverify:\n"
+    for (name, cmd) in verify_steps {
+        out.push("  - name: $name\n    run: ${json_escape(cmd)}\n    timeout_sec: $DEFAULT_VERIFY_TIMEOUT_SEC\n")
+    }
+    out.push("retry:\n  max_attempts: $DEFAULT_MAX_ATTEMPTS\nworkers: [opencode, agy]\n")
+    out
+}
+
+fn has_root_file(repo_realpath: str, name: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(std.path.join(repo_realpath, name)) catch { std.sys.IoError { .. } => false }
+}
+
+fn detect_node_scripts(pkg_json_path: str) -> (bool, bool) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(pkg_json_path) catch {
+        std.sys.IoError { .. } | Malformed { .. } => return (false, false),
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") {
+        return (false, false)
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let scripts_opt = cur.opt_field("scripts") catch { std.json.Bad { .. } => return (false, false) }
+    let .Some(sc) = scripts_opt else { return (false, false) }
+    let has_build = match sc.opt_str("build") catch { std.json.Bad { .. } => .None } {
+        .Some(s) => !s.trim().is_empty(),
+        .None => false,
+    }
+    let has_test = match sc.opt_str("test") catch { std.json.Bad { .. } => .None } {
+        .Some(s) => !s.trim().is_empty(),
+        .None => false,
+    }
+    (has_build, has_test)
+}
+
+/// Detect repository stack from root marker files (strict priority order) and generate a valid factory.yaml.
+pub fn detect_factory_template(repo_realpath: str) -> (str, str) needs { std.sys.Fs } {
+    if has_root_file(repo_realpath, "package.blood") {
+        let steps = Vec.new<(str, str)>()
+        steps.push(("check", "blood check"))
+        steps.push(("test", "blood test"))
+        return ("Blood", build_factory_yaml(steps))
+    }
+    if has_root_file(repo_realpath, "Cargo.toml") {
+        let steps = Vec.new<(str, str)>()
+        steps.push(("build", "cargo build"))
+        steps.push(("test", "cargo test"))
+        return ("Rust", build_factory_yaml(steps))
+    }
+    if has_root_file(repo_realpath, "go.mod") {
+        let steps = Vec.new<(str, str)>()
+        steps.push(("build", "go build ./..."))
+        steps.push(("test", "go test ./..."))
+        return ("Go", build_factory_yaml(steps))
+    }
+    if has_root_file(repo_realpath, "package.json") {
+        let (has_build, has_test) = detect_node_scripts(std.path.join(repo_realpath, "package.json"))
+        if has_build || has_test {
+            let steps = Vec.new<(str, str)>()
+            if has_build {
+                steps.push(("build", "npm run build"))
+            }
+            if has_test {
+                steps.push(("test", "npm test"))
+            }
+            return ("Node.js", build_factory_yaml(steps))
+        }
+        return ("generic", FACTORY_TEMPLATE.clone())
+    }
+    if has_root_file(repo_realpath, "pyproject.toml")
+        || has_root_file(repo_realpath, "setup.py")
+        || has_root_file(repo_realpath, "pytest.ini")
+    {
+        let steps = Vec.new<(str, str)>()
+        steps.push(("test", "python3 -m pytest"))
+        return ("Python", build_factory_yaml(steps))
+    }
+    ("generic", FACTORY_TEMPLATE.clone())
+}
+
 pub fn home_dir() -> str needs { std.sys.Env } fails { ZeroError } {
     match std.sys.Env.var("HOME") {
         .Some(h) if !h.is_empty() => h,
