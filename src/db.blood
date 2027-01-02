@@ -246,6 +246,21 @@ pub fn Store.list_tasks(mut s: Store) -> Vec<Task> needs { std.sys.Fs } fails { 
     out
 }
 
+/// List only actionable exception states in deterministic order:
+/// review_ready, then failed, then blocked; oldest updated_at_ms first, tie-break by id.
+pub fn Store.list_inbox_tasks(mut s: Store) -> Vec<Task> needs { std.sys.Fs } fails { ZeroError } {
+    let rs = s.db.query(
+        "SELECT id, repo, repo_hash, prompt, base_branch, base_commit, branch, worktree, status, attempt, max_attempts, cancel_requested, active_pid, blocked_until_ms, created_at_ms, updated_at_ms, finished_at_ms, error FROM tasks WHERE status IN ('review_ready', 'failed', 'blocked') ORDER BY CASE status WHEN 'review_ready' THEN 0 WHEN 'failed' THEN 1 WHEN 'blocked' THEN 2 ELSE 3 END ASC, updated_at_ms ASC, id ASC;",
+    ) catch { e => fail db_err("list_inbox_tasks", e) }
+    let out = Vec.new<Task>()
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            out.push(row_to_task(row))
+        }
+    }
+    out
+}
+
 pub fn Store.transition(
     mut s: Store,
     id: str,
@@ -726,6 +741,69 @@ pub fn Store.retry_failed_task(mut s: Store, id: str, ts_ms: i64) needs { std.sy
     } catch {
         bsqlite.Error.Constraint => fail env_err("task $id is not in state 'failed'"),
         e => fail db_err("retry_failed_task", e),
+    }
+}
+
+/// Requeue a `review_ready` task with human review feedback without loosening `can_transition(.ReviewReady, .Queued)`.
+pub fn Store.rework_task(mut s: Store, id: str, note: str, ts_ms: i64) needs { std.sys.Fs } fails { ZeroError } {
+    let clean_note = validate_rework_note(note)?
+    let cur = match s.get_task(id)? {
+        .Some(t) => t,
+        .None => fail env_err("task not found: $id"),
+    }
+    if cur.status != "review_ready" {
+        fail env_err("task $id is in state '${cur.status}', expected 'review_ready'")
+    }
+    let _ = s.db.transaction_immediate() { tx =>
+        let chk = Vec.new<bsqlite.OwnedVal>()
+        chk.push(bsqlite.OwnedVal.text(id))
+        let rows = tx.query_params("SELECT status FROM tasks WHERE id = ?;", chk.view_of())?
+        let status_now = match rows.get(0) {
+            .Some(r) => val_str(r, 0).clone(),
+            .None => "",
+        }
+        if status_now != "review_ready" {
+            fail bsqlite.Error.Constraint
+        }
+        let up = Vec.new<bsqlite.OwnedVal>()
+        up.push(bsqlite.OwnedVal.Int(ts_ms))
+        up.push(bsqlite.OwnedVal.text(id))
+        let _ = tx.exec_params(
+            "UPDATE tasks SET status = 'queued', attempt = 0, cancel_requested = 0, active_pid = 0, blocked_until_ms = 0, finished_at_ms = NULL, error = '', updated_at_ms = ? WHERE id = ?;",
+            up.view_of(),
+        )?
+        let ep = Vec.new<bsqlite.OwnedVal>()
+        ep.push(bsqlite.OwnedVal.text(id))
+        ep.push(bsqlite.OwnedVal.Int(ts_ms))
+        ep.push(bsqlite.OwnedVal.text("rework"))
+        ep.push(bsqlite.OwnedVal.text("{\"from\":\"review_ready\",\"status\":\"queued\",\"note\":${json_escape(clean_note)}}"))
+        let _ = tx.exec_params(
+            "INSERT INTO task_events(task_id, ts_ms, kind, data_json) VALUES (?, ?, ?, ?);",
+            ep.view_of(),
+        )?
+        ()
+    } catch {
+        bsqlite.Error.Constraint => fail env_err("task $id is not in state 'review_ready'"),
+        e => fail db_err("rework_task", e),
+    }
+}
+
+pub fn Store.latest_rework_note(mut s: Store, task_id: str) -> Option<str> needs { std.sys.Fs } fails { ZeroError } {
+    let p = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(task_id))
+    let rs = s.db.query_params(
+        "SELECT data_json FROM task_events WHERE task_id = ? AND kind = 'rework' ORDER BY id DESC LIMIT 1;",
+        p.view_of(),
+    ) catch { e => fail db_err("latest_rework_note", e) }
+    let .Some(row) = rs.get(0) else {
+        return .None
+    }
+    let dj = val_str(row, 0)
+    let cur = std.json.Cursor.new(std.bytes.of_str(dj).view_of())
+    let note_opt = cur.opt_str("note") catch { std.json.Bad { .. } => .None }
+    match note_opt {
+        .Some(n) if !n.trim().is_empty() => .Some(n.trim().clone()),
+        _ => .None,
     }
 }
 
