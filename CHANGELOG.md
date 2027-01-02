@@ -4,6 +4,16 @@ All notable changes to Zero are recorded in this file.
 
 ## [Unreleased]
 
+## [v0.1d] - 2027-01-02
+
+### Added
+- Optional `.zero/factory.yaml` `browser:` evidence block (`url`, optional `wait_for`, `screenshot` default `true`, optional `extract` JSON `{"field":"selector"}`). Rejects non-loopback hosts, non-`http`/`https` schemes, URL userinfo, unknown/duplicate keys, invalid `extract` JSON, and `screenshot: false` with no `extract` before creating a worktree (exit `3` / API `400`).
+- Host-side `blood-browser` evidence capture after `verify` commands pass (60s timeout per command, outside `bwrap`, never writing `ui.*` into the worktree): `ui.png` (`screenshot -o`), `ui.json` (`extract --spec`, validated JSON), and deterministic `ui.md` summary with `intent`/`browser_result`/`browser_error` events.
+- Capture failures (missing binary, non-zero exit, timeout, empty PNG, invalid JSON) feed back into the retry loop as gate failures and transition to `failed` once attempts are exhausted (preserving diff/retro/Etch save/`ntfy`).
+- Moved `is_loopback_host` into `src/types.blood` for shared use across `api.blood` and `config.blood`.
+- Unit and fake-`blood-browser` integration tests covering config validation, capture options, missing binary, empty PNG, invalid JSON, and non-zero exit (`26/26` tests), plus real `blood-browser 0.1.14` smoke verification.
+- Updated `README.md` and `docs/zero_ade_solutions.md` (§4, §5b with verified `blood-browser 0.1.14` `serve --cdp --host/--port` flags and v0.1e deferral, §10).
+
 ## [v0.1c] - 2027-01-02 (`c30b433`..`d1fb74e`)
 
 ### Added

@@ -130,7 +130,7 @@ workers: [opencode, agy]   # ordered fallback chain; default if omitted
 - **Required:** `verify` with at least one command. If `.zero/factory.yaml` is missing or invalid, `zero run` refuses *before* creating a worktree, prints the expected template, and exits 3.
 - **Execution:** each command runs via `/bin/sh -c` with cwd = worktree and the normal trusted environment (build caches/toolchains must work). stdout+stderr go to `verify-<attempt>-<name>.log`. Commands stop at the first non-zero exit or timeout; either is a gate failure.
 - **Trust boundary:** verify commands are trusted (repo owner authored). Workers are untrusted and sandboxed (§5).
-- **Defaults:** `retry.max_attempts` 2; `workers` `[opencode, agy]`; per-command timeout 300 s. Optional `browser:` evidence block is defined in §5b (v0.1).
+- **Defaults:** `retry.max_attempts` 2; `workers` `[opencode, agy]`; per-command timeout 300 s. Optional `browser:` evidence block is defined in §5b (v0.1d implemented; loopback-only `url`, no userinfo, optional `wait_for`, `screenshot` default `true`, optional `extract` JSON `{"field":"selector"}`, unknown keys rejected, `screenshot: false` requires `extract`).
 
 ---
 
@@ -181,17 +181,22 @@ Workers are untrusted; verification commands are not.
 ### Stages
 
 - **v0 (worker tool):** bind the `blood-browser` binary read-only into the `bwrap` worker sandbox so implementers/explorers can call one-shot commands (`blood-browser screenshot <url> -o <worktree>/ui.png`, `html`, `text`, `markdown`, `eval`, `extract`) against a dev server the worker started or that is already running. Outputs land in the worktree (or stdout) — no long-running service needed. The adapter's sandbox profile gets the binary mount plus any required font/cert paths.
-- **v0.1 (UI evidence + service):**
+- **v0.1d (UI evidence — implemented 2027-01-02):**
   - Optional `.zero/factory.yaml` block:
     ```yaml
     browser:
-      url: "http://127.0.0.1:3000/"     # app URL (localhost implied http)
-      wait_for: "main"                   # optional selector/text wait
-      screenshot: true                   # saved to artifacts/ui.png
-      extract: '{"title":"h1"}'         # optional spec -> artifacts/ui.json
+      url: "http://127.0.0.1:3000/"     # required http/https loopback only (127.0.0.1, localhost, [::1]), no userinfo
+      wait_for: "main"                   # optional trimmed non-empty selector (<= 256 bytes)
+      screenshot: true                   # optional, default true -> artifacts/ui.png
+      extract: '{"title":"h1"}'         # optional JSON {"field":"selector"} -> artifacts/ui.json
     ```
-    After the gate passes, the daemon captures evidence into `~/.local/share/zero/tasks/<id>/` before `review_ready`; capture failure is a loud gate failure (config said to do it). No `browser:` block → nothing runs.
-  - Daemon-managed service for multi-step browsing: `blood-browser serve --cdp --port 127.0.0.1:9222 --workers 2` (or `serve --mcp`) started only while a browser-needing worker runs, token-protected (`--token` / env, stored in `~/.config/zero/config.yaml` 0600), bound to loopback only — never exposed beyond localhost/tailnet.
+    After all `verify` commands pass, Zero runs trusted host subprocesses (60s timeout each, using `ZERO_BLOOD_BROWSER_BIN` / `PATH`, never inside worker `bwrap`):
+    - `blood-browser screenshot <url> -o <artifacts>/ui.png [--wait-for <wait_for>]` (must exit `0` and write non-empty `ui.png`).
+    - `blood-browser extract <url> --spec <extract> [--wait-for <wait_for>]` (stdout written to `<artifacts>/ui.json`; must exit `0`, be non-empty, and parse as valid JSON).
+    - Always writes deterministic `<artifacts>/ui.md` (URL, wait_for, pass/fail, steps/exit codes/durations, artifact refs, error detail on failure). Never writes `ui.*` into the worktree.
+    - Every capture subprocess logs `intent` and `browser_result` (command, exit code, duration, stderr tail ≤4 KiB); failures also log `browser_error`, feed back into the retry loop as a gate failure, consume the attempt, and transition to `failed` (never `review_ready`) once attempts are exhausted (preserving diff/retro/Etch save/`ntfy`). No `browser:` block → nothing runs.
+- **v0.1e (deferred — daemon-managed service):**
+  - `blood-browser serve --cdp --host 127.0.0.1 --port 9222` (or `serve --host 127.0.0.1 --port 9222 --workers 2 --token-file ...` / `serve --mcp`), started only while a browser-needing worker runs, bound to loopback only — never exposed beyond localhost/tailnet. (Note: `blood-browser 0.1.14` takes `--host` and numeric `--port` separately, not `--port 127.0.0.1:9222`.)
 
 ### Constraints & limits
 
@@ -288,7 +293,7 @@ Workers are untrusted; verification commands are not.
 
 ## 10. Observability & fail-loudly
 
-- **Artifacts per task:** `prompt.md`, per-attempt worker output, `verify-<n>-<name>.log`, `diff.patch` (generated at review/fail time via `git diff base_commit`), `retro.md`, plus `ui.png`/`ui.json`/`ui.md` when the browser evidence block ran (§5b).
+- **Artifacts per task:** `prompt.md`, per-attempt worker output, `verify-<n>-<name>.log`, `diff.patch` (generated at review/fail time via `git diff base_commit`), `retro.md`, plus `ui.png`/`ui.json`/`ui.md` when the `browser:` evidence block ran (v0.1d, §5b).
 - **Every subprocess records:** command, exit code, duration, stderr tail (≤4 KiB) into `task_events`. No exit code is ignored anywhere.
 - **`zero run` exit codes:** `0` review_ready, `1` failed, `2` blocked, `3` usage/config/environment error (missing factory.yaml, missing bwrap, etch pre-flight failure, etc.).
 - **`zero logs <id>`** prints artifact dir and the tail of the latest worker/verify log.

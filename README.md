@@ -8,7 +8,7 @@
 
 Zero takes a task for a git repository, runs a headless coding agent inside a sandboxed worktree, enforces the repository's verification gate, retries with feedback, and stops for a human `approve` or `reject`. State lives locally in SQLite; project memory lives in [Etch](https://tryetch.site). No cloud telemetry, no paid-only dependencies, no Chromium.
 
-> **Status:** `zero-core` v0, v0.1a (planner + read-only explorer), v0.1b (`zero daemon` + authenticated loopback HTTP API), and v0.1c (`init`, `retry`, `promote`, `ntfy`) are implemented and verified. Live `opencode` (`opencode/deepseek-v4.1-flash-free`) passed both the v0 smoke test and the v0.1a planner smoke test (`plan_ready`); `agy` requires `agy login` before it can act as a fallback.
+> **Status:** `zero-core` v0, v0.1a (planner + read-only explorer), v0.1b (`zero daemon` + authenticated loopback HTTP API), v0.1c (`init`, `retry`, `promote`, `ntfy`), and v0.1d (optional browser evidence block) are implemented and verified. Live `opencode` (`opencode/deepseek-v4.1-flash-free`) passed both the v0 smoke test and the v0.1a planner smoke test (`plan_ready`); `agy` requires `agy login` before it can act as a fallback.
 
 ## What v0 does
 
@@ -32,10 +32,11 @@ If all providers are rate-limited/unavailable the task becomes `blocked`; infra 
 
 | Included in v0 (`zero-core`) | Deferred |
 |---|---|
-| `planning` state + strict JSON planner (downgrades on bad output) | v0.1: browser evidence config, managed Blood Browser/CDP service |
+| `planning` state + strict JSON planner (downgrades on bad output) | v0.1e: managed Blood Browser/CDP/MCP service |
 | Sequential read-only explorer (`--ro-bind` worktree) + sequential implementers (single gate) | v0.2: parallel implementers, Ollama adapter, egress-restricted sandbox |
 | `zero daemon` + authenticated loopback HTTP API + CLI daemon routing | Later: mobile PWA, analytics/dashboard, multi-user |
 | `zero init`, `zero retry [--detach]`, `zero promote`, optional `ntfy` push | |
+| Optional `.zero/factory.yaml` `browser:` evidence (`ui.png`, `ui.json`, `ui.md`) | |
 | `opencode` → `agy` fallback with backoff | |
 | Verification gate + retry-with-feedback | |
 | Etch pre-flight injection + deterministic post-flight save + lessons | |
@@ -106,7 +107,15 @@ verify:
 retry:
   max_attempts: 2
 workers: [opencode, agy]
+# Optional browser evidence (captured on host after verify passes, loopback only):
+# browser:
+#   url: "http://127.0.0.1:3000/"
+#   wait_for: "main"                 # optional
+#   screenshot: true                 # optional, default true -> artifacts/ui.png
+#   extract: '{"title":"h1"}'        # optional JSON {"field":"selector"} -> artifacts/ui.json
 ```
+
+When `browser:` is set, `url` must be `http://` or `https://` targeting loopback (`127.0.0.1`, `localhost`, or `[::1]`) without userinfo/credentials; `file://`, non-loopback hosts, unknown keys, and `screenshot: false` with no `extract` exit `3` (API `400`) before creating a worktree. After `verify` commands pass, Zero runs `blood-browser` on the trusted host (60s timeout per step) writing `ui.png`, `ui.json`, and `ui.md` into the task artifacts dir (never the worktree). Any capture failure (missing binary, non-zero exit, timeout, empty PNG, invalid JSON) feeds into retry-with-feedback as a gate failure and transitions to `failed` if attempts are exhausted.
 
 Optional user config `~/.config/zero/config.yaml` (mode `0600`; required `api.token` for `zero daemon`):
 
@@ -183,7 +192,7 @@ tailscale serve --bg http://127.0.0.1:7777
 ### State & artifacts
 
 - SQLite DB + lock: `~/.local/share/zero/zero.db`, `~/.local/share/zero/daemon.lock`
-- Task artifacts: `~/.local/share/zero/tasks/<task-id>/` — `prompt.md`, `attempt-<n>-<provider>.jsonl|log`, `verify-<n>-<name>.log`, `diff.patch`, `retro.md`
+- Task artifacts: `~/.local/share/zero/tasks/<task-id>/` — `prompt.md`, `attempt-<n>-<provider>.jsonl|log`, `verify-<n>-<name>.log`, `diff.patch`, `retro.md` (plus `ui.png`, `ui.json`, `ui.md` when `browser:` is configured)
 - Worktrees: `~/.local/share/zero/worktrees/<repo-name>-<hash8>/<task-id>` on branch `zero/<task-id>`
 - Lessons & proposals: `~/.local/share/zero/repos/<hash8>/lessons.md` and `proposed/AGENTS.md` (Zero never edits a managed repo's `AGENTS.md`/`SKILL.md` automatically; run `zero promote AGENTS.md` or `zero promote SKILL.md` to merge inside `<!-- zero:lessons:start -->` ... `<!-- zero:lessons:end -->`)
 
@@ -194,7 +203,7 @@ tailscale serve --bg http://127.0.0.1:7777
 - **Language:** all orchestration code is Blood (`zero_core` package; official deps `yaml`, `ansi`, `bsqlite`, `http`, `tls.awslc`).
 - **Workers are untrusted:** launched inside `bwrap` with a minimal mount set, `--clearenv`, and no `~/.ssh`, `~/.gnupg`, `~/.etch`, or `~/.config/zero`. Verification commands are trusted and run unsandboxed.
 - **Etch:** worker-side hooks are disabled in the sandbox; Zero runs deterministic `etch search` / `etch save --project <realpath(repo)>` itself and stores lessons outside the repo.
-- **Blood Browser:** the CLI is mounted read-only into the worker sandbox. Browser evidence config and a managed CDP service are v0.1.
+- **Blood Browser:** the CLI is mounted read-only into the worker sandbox, and optional `browser:` blocks capture host-side evidence (`ui.png`, `ui.json`, `ui.md`) after verify commands pass. A daemon-managed CDP/MCP service is deferred to v0.1e.
 - **Single instance & per-repo locking:** one active task per repo in v0; a second daemon instance exits `3`.
 
 See [`docs/zero_ade_solutions.md`](docs/zero_ade_solutions.md) for the full state machine, retry loop, adapter contracts, and §13 spike findings.
@@ -259,7 +268,7 @@ Reload `systemd-logind` (`sudo systemctl restart systemd-logind`) after editing.
 - Live `opencode` runs are smoke-tested manually (not part of `blood test`, which uses fakes); `agy` is unauthenticated on a fresh host until `agy login` is run (its auth failure is classified as `auth` and blocks the provider for 1 hour without consuming an attempt).
 - `zero cancel` records `cancel_requested`, signals the active worker process group (`-pid`), and `run_proc_tracked` polls SQLite every ~250 ms to abort resistant children; a worker that ignores `SIGTERM` inside a short window waits up to ~250 ms for `abort()`.
 - The sandbox has unrestricted network access in v0 (egress restriction is v0.2).
-- No browser evidence block, managed Blood Browser/CDP service, parallel implementers, Ollama adapter, egress restriction, or analytics dashboard yet.
+- No daemon-managed Blood Browser/CDP/MCP service, parallel implementers, Ollama adapter, egress restriction, or analytics dashboard yet.
 
 ## License
 
