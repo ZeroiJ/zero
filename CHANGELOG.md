@@ -4,6 +4,16 @@ All notable changes to Zero are recorded in this file.
 
 ## [Unreleased]
 
+## [v0.1e] - 2027-01-02
+
+### Added
+- Browser evidence hardening: derive exact origin (`scheme://host[:port]`) and pass `--allow-origin <origin>` to both `blood-browser screenshot` and `extract` (blocking cross-origin `302` redirects); validate PNG magic bytes and `<= 10 MiB` cap for `ui.png`, and `<= 1 MiB` cap for `ui.json`.
+- `bwrap` isolation flags: `--unshare-pid --unshare-ipc --unshare-uts --die-with-parent` (shared netns retained until v0.2).
+- Crash-loop breaker in `Store.recover_interrupted`: after 3 consecutive `interrupted` events since the last `retried` event, transition to `failed` with `crash_loop`; `boot_recover` captures and signals recorded worker pgids *before* clearing `active_pid` in SQLite; `zero retry` resets the crash budget.
+- Deterministic `<artifacts>/receipt.json` written after verify + browser evidence pass (canonical `git add -A` diff SHA-256 via temporary `GIT_INDEX_FILE`, `files_touched`, `tests_modified`, `factory_config_modified`, `providers_used`, verify log and `ui.*` hashes/sizes). `approve_task_unlocked` verifies receipt metadata and recomputed diff hash (refuses exit `3` / API `409` on mismatch, leaving `review_ready`); `approve` and `status <id>` warn (without blocking) when tests or `.zero/factory.yaml` were modified.
+- Prompt precedence invariant added to planner, explorer, and implementer prompts.
+- Updated `README.md` and `docs/zero_ade_solutions.md` with the honest gate trust boundary, PID-reuse limit, deferred v0.2 items, and primary-source provider-data caveats (docs checked 2027-01-02; not legal advice).
+
 ## [v0.1d] - 2027-01-02
 
 ### Added

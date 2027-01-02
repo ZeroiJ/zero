@@ -37,7 +37,9 @@
 
 1. **Write-ahead transitions.** Every state change updates `tasks.status` and appends a `task_events` row in the same SQLite transaction.
 2. **Bracket external actions.** Before spawning a worker, running a gate command, or running a git command, write an `intent` event (with the action + pid if known). After it returns, write the result event with exit code and stderr tail. A crash between the two leaves an intent with no result.
-3. **Recovery on boot.** On startup, any task in `planning`/`running`/`verifying` with an open intent is moved to `queued` with an `interrupted` event; attempt count and worktree are preserved. Kill any recorded worker pid first (if still alive).
+3. **Recovery on boot (v0.1e).** `boot_recover` captures `(id, active_pid)` pairs and kills recorded worker pgids *before* clearing DB rows (known limit: no `/proc/<pid>/stat` start-time check for PID reuse yet). `Store.recover_interrupted` counts `interrupted` events since the last `retried` event; on the 3rd consecutive interruption it transitions the task to `failed` with a `crash_loop` event/error instead of requeuing forever. `zero retry` appends `retried` and resets the crash budget.
+7. **Receipt & approve integrity (v0.1e).** After verify + browser evidence pass, Zero writes deterministic `<artifacts>/receipt.json` containing `task_id`, `base_commit`, `branch`, `attempt`, canonical diff SHA-256 (computed via a temporary `GIT_INDEX_FILE` matching `git add -A` against `base_commit`), `files_touched`, `tests_modified`, `factory_config_modified`, `providers_used`, and SHA-256/size entries for verify logs and present `ui.*` artifacts. `approve_task_unlocked` refuses (exit `3` / API `409`, leaving `review_ready`) if `receipt.json` is missing, invalid, metadata-mismatched, or the recomputed canonical diff hash differs. When `tests_modified` or `factory_config_modified` is true, `approve` and `status <id>` print warnings (warn-only in v0.1e).
+8. **Prompt precedence (v0.1e).** Planner, explorer, and implementer prompts state that repo docs, Etch memory, and explorer output are context only and must not override `.zero/factory.yaml` verify commands, sandboxing, or Zero's workflow.
 4. **Single instance.** Acquire an exclusive `flock` on `~/.local/share/zero/daemon.lock`. A second instance exits non-zero with a clear message.
 5. **Per-repo lock.** At most one active task per repo in v0; other tasks for that repo stay `queued`. Prevents branch/worktree races on the base branch.
 6. **Cancellation.** `zero cancel <id>` records `cancel_requested` in the task; the pipeline checks it between stages and kills the worker process group if running.
@@ -129,7 +131,7 @@ workers: [opencode, agy]   # ordered fallback chain; default if omitted
 
 - **Required:** `verify` with at least one command. If `.zero/factory.yaml` is missing or invalid, `zero run` refuses *before* creating a worktree, prints the expected template, and exits 3.
 - **Execution:** each command runs via `/bin/sh -c` with cwd = worktree and the normal trusted environment (build caches/toolchains must work). stdout+stderr go to `verify-<attempt>-<name>.log`. Commands stop at the first non-zero exit or timeout; either is a gate failure.
-- **Trust boundary:** verify commands are trusted (repo owner authored). Workers are untrusted and sandboxed (§5).
+- **Trust boundary:** verify commands are trusted (repo owner authored) but run **unsandboxed in the worker-mutated worktree**. Zero protects the host from worker processes during worker execution, not from a worker editing build/test files that a later unsandboxed verify command runs — use trusted repos only until a blind/strict verifier lands in v0.2. Workers are untrusted and sandboxed (§5).
 - **Defaults:** `retry.max_attempts` 2; `workers` `[opencode, agy]`; per-command timeout 300 s. Optional `browser:` evidence block is defined in §5b (v0.1d implemented; loopback-only `url`, no userinfo, optional `wait_for`, `screenshot` default `true`, optional `extract` JSON `{"field":"selector"}`, unknown keys rejected, `screenshot: false` requires `extract`).
 
 ---
@@ -164,10 +166,12 @@ Workers are untrusted; verification commands are not.
   - read-write: task worktree only
   - read-only/read-write: only the provider's own config/state dirs needed to authenticate and run (per-adapter list; `~/.config/opencode`, its state dir, etc.) and the `blood-browser` binary (§5b)
   - tmpfs `HOME` and `/tmp` (or worktree-local temp) so nothing else in `~` is visible
+  - isolation flags (v0.1e): `--unshare-pid --unshare-ipc --unshare-uts --die-with-parent` (network namespace stays shared until v0.2)
   - hidden: `~/.ssh`, `~/.gnupg`, `~/.etch`, `~/.config/zero`, other repos — never bind-mounted
   - environment whitelist: `PATH`, `HOME`, `LANG`, `TERM` (+ provider-required vars only)
 - **If `bwrap` is missing:** `zero run` fails loudly with install instructions. Development escape hatch only: `ZERO_UNSANDBOXED=1`, printed loudly.
-- **Known limit (v0):** network egress is not restricted (workers must reach model endpoints). Accept and record; v0.2 considers a localhost proxy.
+- **Known limits (v0.1e):** `--unshare-net`/egress proxy, per-task provider-state isolation, managed `blood-browser serve` inside worker `bwrap`, and blind verifier are deferred to v0.2.
+- **Provider data caveat (primary docs checked 2027-01-02; not legal advice):** OpenCode free models may log or retain prompt/code data depending on the backing provider — verify the current model card before sending sensitive repos. `agy` permits unmodified headless CLI execution under the user's login, but forbids token extraction, credential proxying, or seat sharing.
 
 ---
 
@@ -190,9 +194,9 @@ Workers are untrusted; verification commands are not.
       screenshot: true                   # optional, default true -> artifacts/ui.png
       extract: '{"title":"h1"}'         # optional JSON {"field":"selector"} -> artifacts/ui.json
     ```
-    After all `verify` commands pass, Zero runs trusted host subprocesses (60s timeout each, using `ZERO_BLOOD_BROWSER_BIN` / `PATH`, never inside worker `bwrap`):
-    - `blood-browser screenshot <url> -o <artifacts>/ui.png [--wait-for <wait_for>]` (must exit `0` and write non-empty `ui.png`).
-    - `blood-browser extract <url> --spec <extract> [--wait-for <wait_for>]` (stdout written to `<artifacts>/ui.json`; must exit `0`, be non-empty, and parse as valid JSON).
+    After all `verify` commands pass, Zero runs trusted host subprocesses (60s timeout each, using `ZERO_BLOOD_BROWSER_BIN` / `PATH`, never inside worker `bwrap`), deriving exact origin (`scheme://host[:port]`) from `browser.url` and passing `--allow-origin <origin>` (blocks cross-origin `302` redirects):
+    - `blood-browser screenshot <url> -o <artifacts>/ui.png --allow-origin <origin> [--wait-for <wait_for>]` (must exit `0`, non-empty, `<= 10 MiB`, valid PNG signature `89 50 4E 47 0D 0A 1A 0A`).
+    - `blood-browser extract <url> --spec <extract> --allow-origin <origin> [--wait-for <wait_for>]` (stdout written to `<artifacts>/ui.json`; must exit `0`, non-empty, `<= 1 MiB`, and parse as valid JSON).
     - Always writes deterministic `<artifacts>/ui.md` (URL, wait_for, pass/fail, steps/exit codes/durations, artifact refs, error detail on failure). Never writes `ui.*` into the worktree.
     - Every capture subprocess logs `intent` and `browser_result` (command, exit code, duration, stderr tail ≤4 KiB); failures also log `browser_error`, feed back into the retry loop as a gate failure, consume the attempt, and transition to `failed` (never `review_ready`) once attempts are exhausted (preserving diff/retro/Etch save/`ntfy`). No `browser:` block → nothing runs.
 - **v0.1e (deferred — daemon-managed service):**

@@ -207,6 +207,11 @@ test "bwrap profile hides secrets and mounts blood-browser" {
     let args = build_bwrap_args_env("opencode", "/usr/bin/opencode", inner, "/tmp/wt", "/home/testuser", "/tmp/agents", true, false, bb)
     let joined = std.text.join(args, " ")
     assert joined.contains("--clearenv")
+    assert joined.contains("--unshare-pid")
+    assert joined.contains("--unshare-ipc")
+    assert joined.contains("--unshare-uts")
+    assert joined.contains("--die-with-parent")
+    assert !joined.contains("--unshare-net")
     assert joined.contains("--tmpfs /home/testuser")
     assert joined.contains("--ro-bind /etc/ssl /etc/ssl")
     assert joined.contains("--ro-bind /etc/fonts /etc/fonts")
@@ -1024,8 +1029,9 @@ exit 2
         assert md1.contains("ui.json")
         let logged1 = std.sys.Fs.read_text(args_log)?
         assert logged1.contains("screenshot http://127.0.0.1:3000/ -o ")
+        assert logged1.contains("--allow-origin http://127.0.0.1:3000")
         assert logged1.contains("--wait-for main")
-        assert logged1.contains("extract http://127.0.0.1:3000/ --spec {\"title\":\"h1\"}")
+        assert logged1.contains("extract http://127.0.0.1:3000/ --spec {\"title\":\"h1\"} --allow-origin http://127.0.0.1:3000")
 
         // Extract-only with no wait_for skips ui.png and omits --wait-for.
         std.sys.write_text(args_log, "")?
@@ -1121,6 +1127,42 @@ exit 2
         assert !ok6
         assert step6 == "browser_screenshot"
 
+        // Invalid PNG signature rejected.
+        let bad_png_bb = std.path.join(bin, "fake-bb-badpng")
+        std.sys.write_text(bad_png_bb, "#!/bin/sh\nout=\"\"; prev=\"\"\nfor a in \"$$@\"; do if [ \"$$prev\" = \"-o\" ]; then out=\"$$a\"; fi; prev=\"$$a\"; done\nprintf 'NOTAPNG!!' > \"$$out\"\nexit 0\n")?
+        sh_ok(bin, "chmod +x fake-bb-badpng")?
+        let wenv_badpng = WorkerEnv {
+            home: root.clone(), path: bin.clone(), unsandboxed: false, blood_browser_bin: bad_png_bb,
+            opencode_bin: "", agy_bin: "", fake_worker_bin: "", etch_bin: "etch", etch_db: "",
+        }
+        let (ok7, step7, _, _) = run_browser_evidence(mut store, "bt1", adir, wenv_badpng, b_full)?
+        assert !ok7
+        assert step7 == "browser_screenshot"
+
+        // Oversized PNG (>10 MiB) rejected.
+        let big_png_bb = std.path.join(bin, "fake-bb-bigpng")
+        std.sys.write_text(big_png_bb, "#!/bin/sh\nout=\"\"; prev=\"\"\nfor a in \"$$@\"; do if [ \"$$prev\" = \"-o\" ]; then out=\"$$a\"; fi; prev=\"$$a\"; done\npython3 -c 'import sys; f=open(sys.argv[1],\"wb\"); f.write(b\"\\x89PNG\\r\\n\\x1a\\n\" + b\"x\"*(10*1024*1024)); f.close()' \"$$out\"\nexit 0\n")?
+        sh_ok(bin, "chmod +x fake-bb-bigpng")?
+        let wenv_bigpng = WorkerEnv {
+            home: root.clone(), path: bin.clone(), unsandboxed: false, blood_browser_bin: big_png_bb,
+            opencode_bin: "", agy_bin: "", fake_worker_bin: "", etch_bin: "etch", etch_db: "",
+        }
+        let (ok8, step8, _, _) = run_browser_evidence(mut store, "bt1", adir, wenv_bigpng, b_full)?
+        assert !ok8
+        assert step8 == "browser_screenshot"
+
+        // Oversized ui.json (>1 MiB) rejected.
+        let big_json_bb = std.path.join(bin, "fake-bb-bigjson")
+        std.sys.write_text(big_json_bb, "#!/bin/sh\npython3 -c 'print(\"{\\\"x\\\":\\\"\" + \"a\"*(1024*1024+16) + \"\\\"}\")'\nexit 0\n")?
+        sh_ok(bin, "chmod +x fake-bb-bigjson")?
+        let wenv_bigjson = WorkerEnv {
+            home: root.clone(), path: bin.clone(), unsandboxed: false, blood_browser_bin: big_json_bb,
+            opencode_bin: "", agy_bin: "", fake_worker_bin: "", etch_bin: "etch", etch_db: "",
+        }
+        let (ok9, step9, _, _) = run_browser_evidence(mut store, "bt1", adir2, wenv_bigjson, b_ext)?
+        assert !ok9
+        assert step9 == "browser_extract"
+
         let evs = store.get_events("bt1")?
         let saw_res = false
         let saw_err = false
@@ -1130,5 +1172,131 @@ exit 2
         }
         assert saw_res
         assert saw_err
+    }
+}
+
+test "crash loop breaker stops after 3 interruptions and retry resets budget" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let tmp = std.r#test.TempDir.with_prefix("zero-crashloop-")?
+            defer tmp.close_quiet()
+            let store = Store.open(std.path.join(tmp.path(), "zero.db"))?
+            defer store.close()
+            store.create_task("cl1", "/r", "abcd1234", "flaky", "main", "abc", "zero/cl1", "/wt/cl1", 2, 1000)?
+
+            // Interruptions 1 and 2 requeue.
+            store.transition("cl1", .Running, "run1", "{}", "", 1010)?
+            let _ = store.list_interrupted_tasks()?
+            let _ = store.recover_interrupted(1020)?
+            let .Some(t1) = store.get_task("cl1")? else { assert false }
+            assert t1.status == "queued"
+
+            store.transition("cl1", .Running, "run2", "{}", "", 1030)?
+            let _ = store.recover_interrupted(1040)?
+            let .Some(t2) = store.get_task("cl1")? else { assert false }
+            assert t2.status == "queued"
+
+            // Interruption 3 triggers crash_loop -> failed.
+            store.transition("cl1", .Running, "run3", "{}", "", 1050)?
+            let _ = store.recover_interrupted(1060)?
+            let .Some(t3) = store.get_task("cl1")? else { assert false }
+            assert t3.status == "failed"
+            assert t3.error.contains("crash loop")
+            let evs = store.get_events("cl1")?
+            let saw_loop = false
+            for ev in evs {
+                if ev.kind == "crash_loop" { saw_loop = true }
+            }
+            assert saw_loop
+
+            // Retry resets crash budget so next interruption requeues again.
+            store.retry_failed_task("cl1", 2000)?
+            store.transition("cl1", .Running, "run4", "{}", "", 2010)?
+            let _ = store.recover_interrupted(2020)?
+            let .Some(t4) = store.get_task("cl1")? else { assert false }
+            assert t4.status == "queued"
+        }
+    }
+}
+
+test "receipt.json flags, approve integrity verification, and post-gate tamper refusal" {
+    provide { std.sys.Host } {
+        assert is_test_path("tests/foo.blood")
+        assert is_test_path("src/auth/login_test.go")
+        assert is_test_path("web/app.spec.ts")
+        assert is_test_path("web/app.test.js")
+        assert !is_test_path("src/contest.blood")
+        assert is_factory_config_path(".zero/factory.yaml")
+        assert !is_factory_config_path("docs/factory.yaml")
+        assert url_origin("https://127.0.0.1:8443/app?a=1")? == "https://127.0.0.1:8443"
+        assert url_origin("http://LOCALHOST:3000/")? == "http://localhost:3000"
+
+        let tmp = std.r#test.TempDir.with_prefix("zero-receipt-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let repo = std.path.join(root, "repo")
+        let data = std.path.join(root, "data")
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".zero"))?
+        std.sys.Fs.make_dir_all(data)?
+        sh_ok(repo, "git init -b main && git config user.email t@e && git config user.name test")?
+        std.sys.write_text(std.path.join(repo, "a.txt"), "one\n")?
+        std.sys.write_text(std.path.join(repo, ".zero/factory.yaml"), "version: 1\nverify:\n  - name: ok\n    run: \"true\"\n")?
+        sh_ok(repo, "git add . && git commit -m init")?
+        let repo_real = resolve_repo_root(repo)?
+        let base_commit = head_commit(repo_real)?
+        let wt = worktree_path_for(data, "repo", repo_hash8(repo_real), "rc1")
+        create_worktree(repo_real, "zero/rc1", wt, base_commit)?
+        let adir = task_artifacts_dir(data, "rc1")
+        std.sys.Fs.make_dir_all(adir)?
+        std.sys.write_text(std.path.join(adir, "verify-1-ok.log"), "passed\n")?
+        std.sys.write_text(std.path.join(adir, "ui.md"), "# ui\n")?
+
+        // Modify a test file and .zero/factory.yaml in worktree.
+        std.sys.Fs.make_dir_all(std.path.join(wt, "tests"))?
+        std.sys.write_text(std.path.join(wt, "tests/a_test.txt"), "ok\n")?
+        std.sys.write_text(std.path.join(wt, ".zero/factory.yaml"), "version: 1\nverify:\n  - name: ok\n    run: \"echo hi\"\n")?
+        std.sys.write_text(std.path.join(wt, "a.txt"), "two\n")?
+
+        let cdiff = compute_canonical_diff(wt, base_commit, std.path.join(adir, ".tmp-idx"))?
+        let rcpt = write_receipt_json(adir, "rc1", base_commit, "zero/rc1", 1, cdiff, "opencode")?
+        assert rcpt.tests_modified
+        assert rcpt.factory_config_modified
+        let raw_rcpt = std.sys.Fs.read_text(std.path.join(adir, "receipt.json"))?
+        assert raw_rcpt.contains("verify-1-ok.log")
+        assert raw_rcpt.contains("ui.md")
+        assert raw_rcpt.contains("\"providers_used\":\"opencode\"")
+
+        let store = Store.open(std.path.join(data, "zero.db"))?
+        defer store.close()
+        store.create_task("rc1", repo_real, repo_hash8(repo_real), "edit", "main", base_commit, "zero/rc1", wt, 2, 1000)?
+        store.transition("rc1", .Running, "run", "{}", "", 1010)?
+        store.transition("rc1", .Verifying, "ver", "{}", "", 1020)?
+        store.transition("rc1", .ReviewReady, "ok", "{}", "", 1030)?
+
+        // 1. Post-gate tracked edit -> refused exit 3, stays review_ready.
+        std.sys.write_text(std.path.join(wt, "a.txt"), "tampered\n")?
+        let bad1 = try approve_task_unlocked(mut store, data, "rc1")
+        assert bad1.is_err()
+        if bad1 is .Err(e) { assert e.code == EXIT_ENV_ERROR }
+        assert (store.get_task("rc1")?.unwrap_or(Task { id: "", repo: "", repo_hash: "", prompt: "", base_branch: "", base_commit: "", branch: "", worktree: "", status: "", attempt: 0, max_attempts: 0, cancel_requested: false, active_pid: 0, blocked_until_ms: 0, created_at_ms: 0, updated_at_ms: 0, finished_at_ms: .None, error: "" })).status == "review_ready"
+        std.sys.write_text(std.path.join(wt, "a.txt"), "two\n")?
+
+        // 2. Post-gate new untracked file -> refused exit 3.
+        std.sys.write_text(std.path.join(wt, "sneaky.txt"), "evil\n")?
+        let bad2 = try approve_task_unlocked(mut store, data, "rc1")
+        assert bad2.is_err()
+        std.sys.Fs.remove(std.path.join(wt, "sneaky.txt"))?
+
+        // 3. Post-gate deletion -> refused exit 3.
+        std.sys.Fs.remove(std.path.join(wt, "tests/a_test.txt"))?
+        let bad3 = try approve_task_unlocked(mut store, data, "rc1")
+        assert bad3.is_err()
+        std.sys.write_text(std.path.join(wt, "tests/a_test.txt"), "ok\n")?
+
+        // 4. Restored worktree matches receipt -> approve succeeds and warns (without blocking).
+        let msg = approve_task_unlocked(mut store, data, "rc1")?
+        assert msg.contains("WARNING: task modified test files")
+        assert msg.contains("WARNING: task modified .zero/factory.yaml")
+        assert msg.contains("approved rc1")
     }
 }
