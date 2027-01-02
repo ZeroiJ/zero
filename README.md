@@ -8,7 +8,7 @@
 
 Zero takes a task for a git repository, runs a headless coding agent inside a sandboxed worktree, enforces the repository's verification gate, retries with feedback, and stops for a human `approve` or `reject`. State lives locally in SQLite; project memory lives in [Etch](https://tryetch.site). No cloud telemetry, no paid-only dependencies, no Chromium.
 
-> **Status:** `zero-core` v0, v0.1a (planner + read-only explorer), v0.1b (`zero daemon` + authenticated loopback HTTP API), v0.1c (`init`, `retry`, `promote`, `ntfy`), v0.1d (optional browser evidence block), and v0.1e (single-worker trust-boundary hardening) are implemented and verified. Live `opencode` (`opencode/deepseek-v4.1-flash-free`) passed both the v0 smoke test and the v0.1a planner smoke test (`plan_ready`); `agy` requires `agy login` before it can act as a fallback.
+> **Status:** `zero-core` v0, v0.1a (planner + read-only explorer), v0.1b (`zero daemon` + authenticated loopback HTTP API), v0.1c (`init`, `retry`, `promote`, `ntfy`), v0.1d (optional browser evidence block), v0.1e (single-worker trust-boundary hardening), and v0.1f (`inbox` + `rework`) are implemented and verified. Live `opencode` (`opencode/deepseek-v4.1-flash-free`) passed both the v0 smoke test and the v0.1a planner smoke test (`plan_ready`); `agy` requires `agy login` before it can act as a fallback.
 
 ## What v0 does
 
@@ -81,6 +81,8 @@ Run from a repository that has a `.zero/factory.yaml`:
 ```sh
 zero run /path/to/repo "Add input validation to the config loader"
 zero retry [--detach] <task-id>
+zero rework [--detach] <task-id> --note "Keep errors concise"
+zero inbox
 zero promote AGENTS.md   # or SKILL.md (merges proposed lessons inside markers; never commits)
 zero list
 zero status <task-id>
@@ -153,13 +155,14 @@ Start the foreground daemon (requires `api.token` or `ZERO_API_TOKEN`; exits `3`
 zero daemon
 ```
 
-When `zero daemon` is reachable on `http://127.0.0.1:<port>`, `zero run`, `zero run --detach`, `zero approve`, `zero reject`, and `zero cancel` automatically route through the API. When no daemon is running, synchronous local CLI behavior stays unchanged. `list`, `status`, `diff`, and `logs` read SQLite (WAL) / artifacts directly.
+When `zero daemon` is reachable on `http://127.0.0.1:<port>`, `zero run`, `zero run --detach`, `zero retry`, `zero rework`, `zero approve`, `zero reject`, and `zero cancel` automatically route through the API. When no daemon is running, synchronous local CLI behavior stays unchanged. `inbox`, `list`, `status`, `diff`, and `logs` read SQLite (WAL) / artifacts directly.
 
 The daemon binds **only `127.0.0.1`**, rejects non-loopback `Host` headers (`403`), caps request bodies at `64 KiB` (`413`), returns JSON only, and requires `Authorization: Bearer <token>` on every `/api/*` route (`401`, constant-time comparison).
 
 ```sh
 TOKEN="<your token>"
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7777/api/health
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7777/api/inbox
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7777/api/tasks
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"repo":"/path/to/repo","prompt":"Fix the failing test"}' \
@@ -172,6 +175,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
   -d '{"cleanup":false}' http://127.0.0.1:7777/api/tasks/<id>/reject
 curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7777/api/tasks/<id>/cancel
 curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7777/api/tasks/<id>/retry
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"note":"Add missing edge-case test"}' http://127.0.0.1:7777/api/tasks/<id>/rework
 ```
 
 Expose over Tailscale (when installed; tailnet-only TLS):

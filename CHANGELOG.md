@@ -4,6 +4,14 @@ All notable changes to Zero are recorded in this file.
 
 ## [Unreleased]
 
+## [v0.1f] - 2027-01-02
+
+### Added
+- `zero inbox` (direct SQLite read) and `GET /api/inbox` (loopback/auth/Host checked): lists only `review_ready`, `failed`, and `blocked`, ordered `review_ready` -> `failed` -> `blocked`, oldest `updated_at_ms` first, tie-break by `id` (`nothing needs you` when empty).
+- `zero rework [--detach] <id> --note "<text>"` and `POST /api/tasks/{id}/rework`: requeues `review_ready -> queued` only through `Store.rework_task` (`can_transition(.ReviewReady, .Queued)` stays `false`), validates non-empty notes `<= 4 KiB` (exit `3` / API `400`), deletes stale `receipt.json`, records `rework` event, reuses existing worktree/branch, and injects the latest note after `PROMPT_PRECEDENCE_NOTE` in planner and implementer prompts through the normal pipeline (wakes daemon worker on `200`; CLI routes through daemon when reachable).
+- Tests covering inbox filtering/ordering/empty/API JSON, rework note validation/state restrictions/stale receipt removal/prompt placement/crash recovery survival/newer-note replacement, API 200/400/404/409, and CLI daemon/no-daemon E2E.
+- Updated `--help`, `README.md`, and `docs/zero_ade_solutions.md`.
+
 ## [v0.1e] - 2027-01-02
 
 ### Added

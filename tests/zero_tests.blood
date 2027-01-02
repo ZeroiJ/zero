@@ -1300,3 +1300,206 @@ test "receipt.json flags, approve integrity verification, and post-gate tamper r
         assert msg.contains("approved rc1")
     }
 }
+
+test "inbox filters exception states, orders deterministically, and exposes API JSON" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let tmp = std.r#test.TempDir.with_prefix("zero-inbox-")?
+            defer tmp.close_quiet()
+            let data = tmp.path()
+            let db_p = std.path.join(data, "zero.db")
+            let store = Store.open(db_p)?
+
+            let empty_res = try store.list_inbox_tasks()
+            assert (match empty_res {
+                .Ok(xs) => format_inbox_lines(xs) == "nothing needs you\n",
+                .Err(_) => false,
+            })
+
+            // Seed all 10 states; only review_ready, failed, blocked belong in inbox.
+            let seed_res: Result<(), ZeroError> = try {
+                store.create_task("q1", "/repo-a", "11111111", "queued", "main", "s", "zero/q1", "/wt/q1", 2, 100)?
+                store.create_task("p1", "/repo-a", "11111111", "planning", "main", "s", "zero/p1", "/wt/p1", 2, 101)?
+                store.transition("p1", .Planning, "p", "{}", "", 101)?
+                store.create_task("r1", "/repo-a", "11111111", "running", "main", "s", "zero/r1", "/wt/r1", 2, 102)?
+                store.transition("r1", .Running, "r", "{}", "", 102)?
+                store.create_task("v1", "/repo-a", "11111111", "verifying", "main", "s", "zero/v1", "/wt/v1", 2, 103)?
+                store.transition("v1", .Running, "r", "{}", "", 103)?
+                store.transition("v1", .Verifying, "v", "{}", "", 103)?
+                store.create_task("c1", "/repo-a", "11111111", "cancelled", "main", "s", "zero/c1", "/wt/c1", 2, 104)?
+                store.transition("c1", .Cancelled, "c", "{}", "", 104)?
+                store.create_task("a1", "/repo-a", "11111111", "approved", "main", "s", "zero/a1", "/wt/a1", 2, 105)?
+                store.transition("a1", .Running, "r", "{}", "", 105)?
+                store.transition("a1", .Verifying, "v", "{}", "", 105)?
+                store.transition("a1", .ReviewReady, "rr", "{}", "", 105)?
+                store.transition("a1", .Approved, "ap", "{}", "", 105)?
+                store.create_task("j1", "/repo-a", "11111111", "rejected", "main", "s", "zero/j1", "/wt/j1", 2, 106)?
+                store.transition("j1", .Running, "r", "{}", "", 106)?
+                store.transition("j1", .Verifying, "v", "{}", "", 106)?
+                store.transition("j1", .ReviewReady, "rr", "{}", "", 106)?
+                store.transition("j1", .Rejected, "rj", "{}", "", 106)?
+
+                // Actionable states: test status order, updated_at_ms ascending, and id tie-break.
+                store.create_task("rr_new", "/repo-r", "22222222", "new review", "main", "s", "zero/rr_new", "/wt/rr_new", 2, 200)?
+                store.transition("rr_new", .Running, "r", "{}", "", 200)?
+                store.transition("rr_new", .Verifying, "v", "{}", "", 200)?
+                store.transition("rr_new", .ReviewReady, "rr", "{}", "", 500)?
+
+                store.create_task("rr_b", "/repo-r", "22222222", "tie b", "main", "s", "zero/rr_b", "/wt/rr_b", 2, 201)?
+                store.transition("rr_b", .Running, "r", "{}", "", 201)?
+                store.transition("rr_b", .Verifying, "v", "{}", "", 201)?
+                store.transition("rr_b", .ReviewReady, "rr", "{}", "", 300)?
+
+                store.create_task("rr_a", "/repo-r", "22222222", "tie a", "main", "s", "zero/rr_a", "/wt/rr_a", 2, 202)?
+                store.transition("rr_a", .Running, "r", "{}", "", 202)?
+                store.transition("rr_a", .Verifying, "v", "{}", "", 202)?
+                store.transition("rr_a", .ReviewReady, "rr", "{}", "", 300)?
+
+                store.create_task("f1", "/repo-f", "33333333", "broken", "main", "s", "zero/f1", "/wt/f1", 2, 203)?
+                store.transition("f1", .Running, "r", "{}", "", 203)?
+                store.transition("f1", .Failed, "f", "{}", "gate boom", 400)?
+
+                store.create_task("b1", "/repo-b", "44444444", "rate limited", "main", "s", "zero/b1", "/wt/b1", 2, 204)?
+                store.transition("b1", .Running, "r", "{}", "", 204)?
+                store.set_blocked_until("b1", 9999, 100)?
+                store.transition("b1", .Blocked, "b", "{}", "429", 100)?
+                ()
+            }
+            let inbox = try store.list_inbox_tasks()
+            store.close()
+            seed_res?
+            let items = inbox?
+            assert items.len() == 5
+            assert items[0].id == "rr_a"
+            assert items[1].id == "rr_b"
+            assert items[2].id == "rr_new"
+            assert items[3].id == "f1"
+            assert items[4].id == "b1"
+
+            let formatted = format_inbox_lines(items)
+            assert formatted.contains("rr_a  review_ready")
+            assert formatted.contains("gate boom")
+            assert formatted.contains("429")
+
+            let cfg_lim = http.Config { max_body: MAX_API_BODY_BYTES }
+            let tok = std.Redacted.new("inbox-tok")
+            provide { TestApiCtx(data.clone(), tok), ZeroApp } {
+                let r_noauth = http.call_req(http.TestReq.get("/api/inbox").host("127.0.0.1:7777"), cfg_lim)
+                assert r_noauth.status == 401
+                let r_ok = http.call_req(http.TestReq.get("/api/inbox").host("127.0.0.1:7777").bearer("inbox-tok"), cfg_lim)
+                assert r_ok.status == 200
+                let body = std.text.from_utf8_lossy(r_ok.body.view_of())
+                assert body.contains("\"tasks\":[")
+                assert body.contains("\"rr_a\"")
+                assert body.contains("\"f1\"")
+                assert body.contains("\"b1\"")
+                assert !body.contains("\"q1\"")
+                assert !body.contains("\"p1\"")
+                assert !body.contains("\"a1\"")
+                assert !body.contains("\"j1\"")
+                assert !body.contains("\"c1\"")
+                assert body.contains("\"blocked_until_ms\"")
+                assert body.contains("\"updated_at_ms\"")
+                assert body.contains("\"created_at_ms\"")
+            }
+        }
+    }
+}
+
+test "rework validation, stale receipt removal, prompt injection, and API statuses" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            assert !can_transition(.ReviewReady, .Queued)
+            assert (try validate_rework_note("   ")).is_err()
+            let huge = ""
+            for _ in 0..4200 {
+                huge.push("x")
+            }
+            assert (try validate_rework_note(huge)).is_err()
+            assert validate_rework_note("  add validation  ")? == "add validation"
+
+            let planner_p = build_planner_prompt("task body", "", "", "fix edge case")
+            let p_note = planner_p.find(PROMPT_PRECEDENCE_NOTE) catch { NotFound { .. } => 99999 }
+            let p_rw = planner_p.find("fix edge case") catch { NotFound { .. } => 0 }
+            assert p_rw > p_note
+
+            let impl_p = format_subtask_prompt("task body", Subtask { role: .Implementer, files: [], prompt: "do work" }, false, "fix edge case")
+            let i_note = impl_p.find(PROMPT_PRECEDENCE_NOTE) catch { NotFound { .. } => 99999 }
+            let i_rw = impl_p.find("fix edge case") catch { NotFound { .. } => 0 }
+            assert i_rw > i_note
+
+            let tmp = std.r#test.TempDir.with_prefix("zero-rework-")?
+            defer tmp.close_quiet()
+            let data = tmp.path()
+            let db_p = std.path.join(data, "zero.db")
+            let adir = task_artifacts_dir(data, "rw1")
+            std.sys.Fs.make_dir_all(adir)?
+            let rcpt_path = std.path.join(adir, "receipt.json")
+            std.sys.write_text(rcpt_path, "{\"stale\":true}")?
+
+            let store = Store.open(db_p)?
+            let prep: Result<(), ZeroError> = try {
+                store.create_task("rw1", "/r", "12345678", "orig", "main", "base1", "zero/rw1", "/wt/rw1", 2, 1000)?
+                store.create_task("rwf", "/r", "12345678", "failed", "main", "base1", "zero/rwf", "/wt/rwf", 2, 1001)?
+                store.transition("rwf", .Running, "r", "{}", "", 1002)?
+                store.transition("rwf", .Failed, "f", "{}", "nope", 1003)?
+                // Non-review_ready rejected.
+                let bad_q = try store.rework_task("rw1", "note", 1010)
+                assert bad_q.is_err()
+                let bad_f = try store.rework_task("rwf", "note", 1010)
+                assert bad_f.is_err()
+
+                store.transition("rw1", .Running, "run", "{}", "", 1020)?
+                store.set_attempt("rw1", 2, 1025)?
+                store.transition("rw1", .Verifying, "ver", "{}", "", 1030)?
+                store.transition("rw1", .ReviewReady, "rr", "{}", "", 1040)?
+                let _ = rework_task_unlocked(mut store, data, "rw1", "  first note  ")?
+                assert !(std.sys.Fs.exists(rcpt_path) catch { std.sys.IoError { .. } => true })
+                let .Some(t1) = store.get_task("rw1")? else { assert false }
+                assert t1.status == "queued"
+                assert t1.attempt == 0
+                assert t1.active_pid == 0
+                assert !t1.cancel_requested
+                assert t1.blocked_until_ms == 0
+                assert t1.finished_at_ms.is_none()
+                assert t1.error.is_empty()
+                assert t1.branch == "zero/rw1"
+                assert t1.worktree == "/wt/rw1"
+                assert t1.base_commit == "base1"
+                assert store.latest_rework_note("rw1")? == .Some("first note")
+
+                // Survives crash recovery; newer rework note replaces older.
+                store.transition("rw1", .Running, "run2", "{}", "", 1050)?
+                let _ = store.recover_interrupted(1060)?
+                assert store.latest_rework_note("rw1")? == .Some("first note")
+                store.transition("rw1", .Running, "run3", "{}", "", 1070)?
+                store.transition("rw1", .Verifying, "ver3", "{}", "", 1080)?
+                store.transition("rw1", .ReviewReady, "rr3", "{}", "", 1090)?
+                ()
+            }
+            store.close()
+            prep?
+
+            let cfg_lim = http.Config { max_body: MAX_API_BODY_BYTES }
+            let tok = std.Redacted.new("rw-tok")
+            provide { TestApiCtx(data.clone(), tok), ZeroApp } {
+                let r_404 = http.call_req(http.TestReq.post("/api/tasks/missing/rework").host("127.0.0.1:7777").bearer("rw-tok").body_json("{\"note\":\"hi\"}"), cfg_lim)
+                assert r_404.status == 404
+                let r_409 = http.call_req(http.TestReq.post("/api/tasks/rwf/rework").host("127.0.0.1:7777").bearer("rw-tok").body_json("{\"note\":\"hi\"}"), cfg_lim)
+                assert r_409.status == 409
+                let r_400_empty = http.call_req(http.TestReq.post("/api/tasks/rw1/rework").host("127.0.0.1:7777").bearer("rw-tok").body_json("{\"note\":\"   \"}"), cfg_lim)
+                assert r_400_empty.status == 400
+                let r_400_miss = http.call_req(http.TestReq.post("/api/tasks/rw1/rework").host("127.0.0.1:7777").bearer("rw-tok").body_json("{}"), cfg_lim)
+                assert r_400_miss.status == 400
+                let r_200 = http.call_req(http.TestReq.post("/api/tasks/rw1/rework").host("127.0.0.1:7777").bearer("rw-tok").body_json("{\"note\":\"second note\"}"), cfg_lim)
+                assert r_200.status == 200
+                assert std.text.from_utf8_lossy(r_200.body.view_of()).contains("\"status\":\"queued\"")
+            }
+
+            let st2 = Store.open(db_p)?
+            let latest_res = try st2.latest_rework_note("rw1")
+            st2.close()
+            assert latest_res? == .Some("second note")
+        }
+    }
+}
