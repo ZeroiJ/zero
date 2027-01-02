@@ -1202,13 +1202,209 @@ pub fn init_repo(repo_arg: str) -> str needs { std.sys.Fs, std.sys.Process, std.
     if exists {
         fail env_err("$cfg_file already exists; refusing to overwrite")
     }
+    let (stack, content) = detect_factory_template(repo_realpath)
+    let parsed = parse_factory_yaml(content)?
+    let cmd_names = Vec.new<str>()
+    for step in parsed.verify {
+        cmd_names.push(step.name.clone())
+    }
     std.sys.Fs.make_dir_all(zero_dir) catch {
         e => fail env_err("failed to create ${e.path}"),
     }
-    std.sys.write_text(cfg_file, FACTORY_TEMPLATE) catch {
+    std.sys.write_text(cfg_file, content) catch {
         e => fail env_err("failed to write ${e.path}"),
     }
-    "created $cfg_file\nnext: edit verify commands, then run: zero run $repo_realpath \"<task>\"\n"
+    "created $cfg_file\ndetected: $stack (verify: ${std.text.join(cmd_names, ", ")}; edit to customize)\nrepo: $repo_realpath\nnext: zero run $repo_realpath \"<task>\"\n"
+}
+
+pub struct DoctorResult {
+    pub exit_code: u8,
+    pub report: str,
+}
+
+/// Read-only environment and optional repo diagnostic. Never runs verify commands, never mutates state,
+/// and never prints secrets (api.token or ntfy.topic).
+pub fn run_doctor_with_env(
+    wenv: WorkerEnv,
+    cfg_path: str,
+    fallback_data_dir: str,
+    repo_arg_opt: Option<str>,
+) -> DoctorResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let out = ""
+    let failed = false
+
+    // 1. Core tools and providers.
+    match find_in_path_env(wenv.path, "git") {
+        .Some(p) => out.push("ok: git found ($p)\n"),
+        .None => {
+            out.push("fail: git not found on PATH\n")
+            failed = true
+        },
+    }
+    if wenv.unsandboxed {
+        out.push("warn: ZERO_UNSANDBOXED=1 is set — workers will run WITHOUT bwrap sandbox\n")
+    }
+    match find_in_path_env(wenv.path, "bwrap") {
+        .Some(p) => out.push("ok: bwrap found ($p)\n"),
+        .None => {
+            if wenv.unsandboxed {
+                out.push("warn: bwrap not found on PATH (bypassed by ZERO_UNSANDBOXED=1)\n")
+            } else {
+                out.push("fail: bwrap not found on PATH (install bubblewrap)\n")
+                failed = true
+            }
+        },
+    }
+    let etch_bin = if wenv.etch_bin.is_empty() { "etch" } else { wenv.etch_bin }
+    match find_in_path_env(wenv.path, etch_bin) {
+        .Some(p) => out.push("ok: etch found ($p)\n"),
+        .None => {
+            out.push("fail: etch not found ('$etch_bin')\n")
+            failed = true
+        },
+    }
+    match resolve_blood_browser_env(wenv) {
+        .Some(p) => out.push("ok: blood-browser found ($p)\n"),
+        .None => out.push("warn: blood-browser not found (optional; needed for browser: evidence)\n"),
+    }
+    let oc_bin = provider_binary_env(wenv, "opencode")
+    let has_oc = find_in_path_env(wenv.path, oc_bin) is .Some(_)
+    if has_oc {
+        out.push("ok: opencode found ($oc_bin)\n")
+    } else {
+        out.push("warn: opencode not found ('$oc_bin')\n")
+    }
+    let agy_bin = provider_binary_env(wenv, "agy")
+    let has_agy = find_in_path_env(wenv.path, agy_bin) is .Some(_)
+    if has_agy {
+        out.push("ok: agy found ($agy_bin)\n")
+    } else {
+        out.push("warn: agy not found ('$agy_bin')\n")
+    }
+    if !has_oc && !has_agy {
+        out.push("fail: no worker provider found (install opencode or agy)\n")
+        failed = true
+    }
+    out.push("ok: provider login status not checked (no quota consumed)\n")
+
+    // 2. User config (read-only, no secrets printed).
+    let effective_data_dir = fallback_data_dir.clone()
+    let cfg_exists = std.sys.Fs.exists(cfg_path) catch { std.sys.IoError { .. } => false }
+    if !cfg_exists {
+        out.push("warn: user config not found at $cfg_path (CLI works without it; daemon and ntfy require it)\n")
+    } else {
+        match try std.sys.Fs.lstat(cfg_path) {
+            .Ok(st) => {
+                if st.mode == 0 {
+                    out.push("warn: user config permissions not checked (mode unavailable)\n")
+                } else if (st.mode & 511) != 384 {
+                    out.push("warn: user config $cfg_path is not mode 0600 (run: chmod 600 $cfg_path)\n")
+                } else {
+                    out.push("ok: user config mode is 0600\n")
+                }
+            },
+            .Err(_) => out.push("warn: user config permissions could not be checked\n"),
+        }
+        let cfg_text_res: Result<str, ZeroError> = try {
+            std.sys.Fs.read_text(cfg_path) catch {
+                std.sys.IoError { .. } => fail env_err("could not read user config $cfg_path"),
+                Malformed { .. } => fail env_err("user config $cfg_path is not valid UTF-8"),
+            }
+        }
+        match cfg_text_res {
+            .Err(e) => {
+                out.push("fail: ${e.msg}\n")
+                failed = true
+            },
+            .Ok(cfg_text) => {
+                match try parse_zero_config(cfg_text, fallback_data_dir) {
+                    .Err(e) => {
+                        out.push("fail: invalid user config $cfg_path: ${first_line(e.msg)}\n")
+                        failed = true
+                    },
+                    .Ok(cfg) => {
+                        effective_data_dir = cfg.data_dir.clone()
+                        out.push("ok: user config valid ($cfg_path)\n")
+                        if !cfg.api_token.expose().trim().is_empty() {
+                            out.push("ok: api.token configured (value hidden)\n")
+                        } else {
+                            out.push("warn: api.token not configured (required for zero daemon)\n")
+                        }
+                        if !cfg.ntfy_url.is_empty() && !cfg.ntfy_topic.expose().trim().is_empty() {
+                            out.push("ok: ntfy configured (url=${cfg.ntfy_url}, topic hidden)\n")
+                        } else {
+                            out.push("ok: ntfy not configured\n")
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    // 3. Data dir (read-only).
+    let data_exists = std.sys.Fs.exists(effective_data_dir) catch { std.sys.IoError { .. } => false }
+    if data_exists {
+        out.push("ok: data_dir exists ($effective_data_dir)\n")
+    } else {
+        out.push("ok: data_dir not created yet ($effective_data_dir)\n")
+    }
+
+    // 4. Optional repo check (never executes verify commands).
+    let repo_root_opt: Option<str> = match repo_arg_opt {
+        .Some(repo_arg) => {
+            match try resolve_repo_root(repo_arg) {
+                .Ok(root) => .Some(root),
+                .Err(e) => {
+                    out.push("fail: repo '$repo_arg' is not a valid git repository: ${first_line(e.msg)}\n")
+                    failed = true
+                    .None
+                },
+            }
+        },
+        .None => {
+            match try resolve_repo_root(".") {
+                .Ok(root) => .Some(root),
+                .Err(_) => {
+                    out.push("ok: repo check skipped (current directory is not a git repository)\n")
+                    .None
+                },
+            }
+        },
+    }
+    if repo_root_opt is .Some(repo_root) {
+        match try load_factory_config(repo_root) {
+            .Err(e) => {
+                out.push("fail: invalid or missing .zero/factory.yaml in $repo_root (run 'zero init $repo_root'): ${first_line(e.msg)}\n")
+                failed = true
+            },
+            .Ok(fcfg) => {
+                let vnames = Vec.new<str>()
+                for v in fcfg.verify {
+                    vnames.push(v.name.clone())
+                }
+                let browser_note = match fcfg.browser {
+                    .Some(b) => "configured (${b.url})",
+                    .None => "not configured",
+                }
+                out.push("ok: repo valid ($repo_root)\n")
+                out.push("ok: verify commands: ${std.text.join(vnames, ", ")} (not executed)\n")
+                out.push("ok: workers: ${std.text.join(fcfg.workers, ", ")}\n")
+                out.push("ok: browser evidence: $browser_note\n")
+            },
+        }
+    }
+
+    DoctorResult {
+        exit_code: if failed { EXIT_ENV_ERROR } else { EXIT_OK },
+        report: out,
+    }
+}
+
+pub fn run_doctor(repo_arg_opt: Option<str>) -> DoctorResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ZeroError } {
+    let wenv = capture_worker_env()?
+    let cfg_path = config_path()?
+    let data_dir = default_data_dir()?
+    run_doctor_with_env(wenv, cfg_path, data_dir, repo_arg_opt)
 }
 
 pub fn promote_repo_file_with_data_dir(

@@ -5,7 +5,8 @@ usage: zero <command> [args]
 
 commands:
   daemon                    Run foreground daemon with authenticated loopback HTTP API
-  init [<repo>]             Create .zero/factory.yaml in repo (default: .) without overwriting
+  doctor [<repo>]           Read-only check of tools, config, and optional repo (never runs verify)
+  init [<repo>]             Detect repo stack and create .zero/factory.yaml without overwriting
   run [--detach] <repo> <prompt>
                             Run a task in an isolated worktree (routes through daemon if running)
   retry [--detach] <id>     Requeue and re-run a failed task, reusing its worktree and branch
@@ -46,6 +47,23 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client, std.tas
             EXIT_OK
         },
         "daemon" => run_daemon(),
+        "doctor" => {
+            if args.len() > 2 {
+                std.sys.Stdio.eprintln("usage: zero doctor [<repo>]")
+                return EXIT_ENV_ERROR
+            }
+            let repo_opt: Option<str> = if args.len() == 2 { .Some(args[1].clone()) } else { .None }
+            match try run_doctor(repo_opt) {
+                .Ok(res) => {
+                    write_out(res.report)
+                    res.exit_code
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    e.code
+                },
+            }
+        },
         "init" => {
             if args.len() > 2 {
                 std.sys.Stdio.eprintln("usage: zero init [<repo>]")
