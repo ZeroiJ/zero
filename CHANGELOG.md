@@ -1,0 +1,44 @@
+# Changelog
+
+All notable changes to Zero are recorded in this file.
+
+## [Unreleased]
+
+## [v0.1c] - 2027-01-02 (`c30b433`..`d1fb74e`)
+
+### Added
+- `zero init [<repo>]`: resolves git root (default `.`), writes `.zero/factory.yaml` from `FACTORY_TEMPLATE`, refuses overwrite (exit `3`), never auto-commits.
+- `zero retry [--detach] <id>` and `POST /api/tasks/{id}/retry`: requeues `failed -> queued` only through `Store.retry_failed_task` (preserving repo/prompt/base commit/branch/worktree/max attempts, resetting attempt to `0`, logging `retried`; API returns `404` missing / `409` non-failed / `200` on retry). Routes through daemon when reachable; runs synchronously otherwise.
+- Deterministic lesson proposals (`~/.local/share/zero/repos/<hash8>/proposed/AGENTS.md`) excluding lessons already present in the repo's `AGENTS.md`, plus `zero promote <AGENTS.md|SKILL.md>` to merge inside `<!-- zero:lessons:start -->` ... `<!-- zero:lessons:end -->` without auto-committing, regenerating/clearing the proposal afterward.
+- Optional `ntfy` push notifications (`ntfy: { url, topic }` in `~/.config/zero/config.yaml`, `topic` redacted in `std.Redacted<str>`, validated `[A-Za-z0-9_-]+`, `http://`/`https://` URL, `<= 5s` timeout). Best-effort `POST <url>/<topic>` with body `zero: task <short-id> <status> (<repo-name>)` on `review_ready` and `failed` only (including retried tasks); records `ntfy_sent` / `ntfy_error` with topic scrubbed.
+- `tls.awslc` dependency (`allow_ffi: true`) + `http.DnsLookup` for HTTPS `ntfy` alongside loopback HTTP.
+- Unit and integration tests for `init`, `retry`, proposals/`promote`, `ntfy` config/redaction, and `ntfy` trigger matrix/scrubbing (`24/24` passing), plus docs updates (`--help`, `README.md`, `docs/ONBOARDING.md`, `docs/zero_ade_solutions.md`).
+
+### Fixed
+- `resolve_repo_root` now fails with exit `3` (`env_err`, HTTP `400`) instead of exit `1` on non-git paths.
+
+## [v0.1b] - 2027-01-01 (`4db703b`..`c888f9e`)
+
+### Added
+- `zero daemon` foreground process with `daemon.lock`, SQLite boot recovery, single-task-at-a-time execution loop honoring per-repo locking, `blocked_until_ms` auto-requeue without busy-spin, and `SIGINT`/`SIGTERM` shutdown.
+- Authenticated loopback-only HTTP API (`127.0.0.1:<port>`, non-loopback `Host` -> `403`, constant-time `Authorization: Bearer <token>` -> `401`, `64 KiB` body cap -> `413`, JSON-only responses): `GET /api/health`, `GET /api/tasks`, `GET /api/tasks/{id}`, `GET /api/tasks/{id}/diff`, `GET /api/tasks/{id}/logs`, `POST /api/tasks`, `POST /api/tasks/{id}/approve`, `POST /api/tasks/{id}/reject`, `POST /api/tasks/{id}/cancel`.
+- Optional `api: { port, token }` config plus `ZERO_API_PORT` / `ZERO_API_TOKEN` overrides (`zero daemon` exits `3` with setup instructions if token missing; never auto-generates or logs token).
+- CLI daemon routing for `run [--detach]`, `approve`, `reject`, and `cancel` (fails loudly with exit `3` on `401`/`403`; falls back to synchronous local execution only when no daemon is listening).
+- `ops/zero-daemon.service` and `ops/logind-zero.conf` reference files (not auto-installed), `http`/`tls` deps, `WorkerEnv` snapshot, SQLite `blocked_until_ms` migration, tests (`19/19`), and docs updates.
+
+## [v0.1a] - 2027-01-01 (`101da1e`..`9fb42f2`)
+
+### Added
+- `planning` state between `queued` and `running` (including boot recovery and per-repo active checks).
+- Strict JSON planner (`parse_plan_json`) that degrades to a single implementer with `plan_degraded` on invalid JSON, trailing content, empty subtasks, unknown role, bad `files`, blank prompt, or zero implementers.
+- Read-only sequential explorer subtasks enforced via `--ro-bind` worktree in `bwrap`, with bounded report injection (`8 KiB` cap).
+- Sequential implementer subtasks sharing the same worktree/branch with a single verification gate after the last.
+
+## [v0] - 2027-01-01 (`4e7c806`..`f8c3ed7`)
+
+### Added
+- Initial `zero_core` Blood `0.0.30` package (`yaml`, `ansi`, `bsqlite`), base spec (`docs/zero_ade_specification.md`), v0 contracts and resolved §13 spikes (`docs/zero_ade_solutions.md`).
+- SQLite state store (`WAL`), write-ahead `task_events`, exclusive `flock`, crash recovery, provider router/backoff (`opencode` -> `agy`), `bwrap` worker sandbox with read-only `blood-browser` CLI mount.
+- Verification gate runner, retry-with-feedback loop (`8 KiB` ANSI-stripped tail), Etch pre-flight search and deterministic post-flight save (`--project <realpath(repo)>`), deterministic retro and `lessons.md` dedupe.
+- CLI (`run`, `status`, `list`, `diff`, `logs`, `approve`, `reject`, `cancel`), live `cancel` process-group kill (`-active_pid`), unit/integration tests, `README.md`, `CONTRIBUTING.md`, `docs/ONBOARDING.md`.
+- Repository organization (`src/`, `tests/`, `docs/`), official brand assets (`assets/brand/`), and design-only analytics UI prototype (`ui/analytics/`).

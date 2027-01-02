@@ -59,7 +59,7 @@ Before committing/pushing:
 - [ ] `blood lint` has no warnings
 - [ ] `blood test --show-output` passes (`11` tests currently)
 - [ ] `blood build -o ./zero_core` succeeds (Clang warning noted, not introduced by you)
-- [ ] Docs updated when behavior, config, CLI flags, exit codes, or contracts change
+- [ ] `CHANGELOG.md` and relevant docs updated when behavior, config, CLI flags, exit codes, or contracts change
 - [ ] No secrets, host state, or generated artifacts staged
 - [ ] If you touched adapters or sandbox mounts, say whether you ran a live provider smoke test (and which provider/model); if not, note it as untested
 
