@@ -112,6 +112,79 @@ fn compose_prompt(base_prompt: str, memory_block: str, docs_block: str, failure_
     out
 }
 
+fn refresh_proposed_lessons(
+    mut store: Store,
+    data_dir: str,
+    repo_realpath: str,
+    repo_hash: str,
+    file_name: str,
+) needs { std.sys.Fs } fails { ZeroError } {
+    let target_path = std.path.join(repo_realpath, file_name)
+    let target_content = if (std.sys.Fs.exists(target_path) catch {
+        e => fail fail_err("failed to stat ${e.path}"),
+    }) {
+        std.sys.Fs.read_text(target_path) catch {
+            std.sys.IoError { path: p, .. } => fail fail_err("failed to read $p"),
+            Malformed { .. } => fail fail_err("$target_path is not valid UTF-8"),
+        }
+    } else {
+        ""
+    }
+    let lessons = store.list_lessons_for_repo(repo_realpath)?
+    let proposal = build_proposed_lessons_md(lessons, target_content)
+    let prop_path = repo_proposed_path(data_dir, repo_hash, file_name)
+    if proposal.is_empty() {
+        if (std.sys.Fs.exists(prop_path) catch { std.sys.IoError { .. } => false }) {
+            write_text_checked(prop_path, "")?
+        }
+        return
+    }
+    let pdir = std.path.parent(prop_path) catch { NotFound { .. } => fail fail_err("bad proposed path") }
+    std.sys.Fs.make_dir_all(pdir) catch { e => fail fail_err("failed to create ${e.path}") }
+    write_text_checked(prop_path, proposal)?
+}
+
+pub fn send_ntfy_if_configured(
+    mut store: Store,
+    zero_cfg: ZeroConfig,
+    task_id: str,
+    status: str,
+    repo_name: str,
+) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if status != "review_ready" && status != "failed" {
+        return
+    }
+    let topic = zero_cfg.ntfy_topic.expose()
+    if zero_cfg.ntfy_url.is_empty() || topic.trim().is_empty() {
+        return
+    }
+    let url = "${zero_cfg.ntfy_url}/$topic"
+    let body = format_ntfy_message(task_id, status, repo_name)
+    let req = http.ClientRequest.post(url)
+        .with_text_body(body)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: NTFY_CONNECT_TIMEOUT_MS,
+            total_ms: NTFY_TOTAL_TIMEOUT_MS,
+        })
+    let res = try http.Client.execute(req)
+    let (kind, data_json): (str, str) = match res {
+        .Ok(resp) => {
+            if resp.status >= 200 && resp.status < 300 {
+                ("ntfy_sent", "{\"status\":${resp.status}}")
+            } else {
+                ("ntfy_error", "{\"status\":${resp.status}}")
+            }
+        },
+        .Err(e) => {
+            let safe = scrub_secret(e.describe(), topic)
+            ("ntfy_error", "{\"error\":${json_escape(head_bytes_utf8(safe, 300))}}")
+        },
+    }
+    store.append_event(task_id, kind, data_json, now_ms()) catch {
+        ev_err => std.sys.Stdio.eprintln("warn: failed to record $kind: ${ev_err.msg}"),
+    }
+}
+
 fn write_retro_and_lesson(
     mut store: Store,
     repo_realpath: str,
@@ -135,6 +208,7 @@ fn write_retro_and_lesson(
         let ldir = std.path.parent(lp) catch { NotFound { .. } => fail fail_err("bad lessons path") }
         std.sys.Fs.make_dir_all(ldir) catch { e => fail fail_err("failed to create ${e.path}") }
         append_text_checked(lp, "- $lesson")?
+        refresh_proposed_lessons(mut store, data_dir, repo_realpath, repo_hash, "AGENTS.md")?
     }
     lesson
 }
@@ -469,7 +543,7 @@ pub fn execute_queued_task(
     zero_cfg: ZeroConfig,
     wenv: WorkerEnv,
     task_id: str,
-) -> RunSummary needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ZeroError } {
+) -> RunSummary needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client } fails { ZeroError } {
     let .Some(task) = store.get_task(task_id)? else {
         fail env_err("task not found: $task_id")
     }
@@ -516,6 +590,7 @@ pub fn execute_queued_task(
         create_worktree(repo_realpath, branch, worktree, base_commit) catch {
             e => {
                 store.transition(task_id, .Failed, "worktree_error", "{\"error\":${json_escape(e.msg)}}", e.msg, now_ms())?
+                send_ntfy_if_configured(mut store, zero_cfg, task_id, "failed", repo_name)
                 return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "failed", message: e.msg }
             },
         }
@@ -652,6 +727,7 @@ pub fn execute_queued_task(
             let lesson = write_retro_and_lesson(mut store, repo_realpath, rhash, zero_cfg.data_dir, artifacts_dir, task_id, "failed", repo_name, attempt, "", msg, ds)?
             let _ = save_etch_postflight(etch_client, repo_realpath, repo_name, task_id, "failed", base_commit, prompt, attempt, providers_used, "", ds, worktree, lesson)
             store.transition(task_id, .Failed, "task_timeout", "{}", msg, now_ms())?
+            send_ntfy_if_configured(mut store, zero_cfg, task_id, "failed", repo_name)
             return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "failed", message: msg }
         }
 
@@ -712,6 +788,7 @@ pub fn execute_queued_task(
             let lesson = write_retro_and_lesson(mut store, repo_realpath, rhash, zero_cfg.data_dir, artifacts_dir, task_id, "failed", repo_name, attempt, "", last_worker_err, ds)?
             let _ = save_etch_postflight(etch_client, repo_realpath, repo_name, task_id, "failed", base_commit, prompt, attempt, providers_used, "", ds, worktree, lesson)
             store.transition(task_id, .Failed, "workers_failed", "{\"error\":${json_escape(last_worker_err)}}", last_worker_err, now_ms())?
+            send_ntfy_if_configured(mut store, zero_cfg, task_id, "failed", repo_name)
             return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "failed", message: "all workers failed: $last_worker_err\nartifacts: $artifacts_dir" }
         }
 
@@ -729,9 +806,11 @@ pub fn execute_queued_task(
             let lesson = write_retro_and_lesson(mut store, repo_realpath, rhash, zero_cfg.data_dir, artifacts_dir, task_id, "review_ready", repo_name, attempt, "", "", ds)?
             if save_etch_postflight(etch_client, repo_realpath, repo_name, task_id, "review_ready", base_commit, prompt, attempt, providers_used, "", ds, worktree, lesson) is .Some(e_err) {
                 store.transition(task_id, .Failed, "etch_error", "{\"error\":${json_escape(e_err)}}", e_err, now_ms())?
+                send_ntfy_if_configured(mut store, zero_cfg, task_id, "failed", repo_name)
                 return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "failed", message: "etch post-flight save failed: $e_err\nartifacts: $artifacts_dir" }
             }
             store.transition(task_id, .ReviewReady, "gate_passed", "{\"attempt\":$attempt}", "", now_ms())?
+            send_ntfy_if_configured(mut store, zero_cfg, task_id, "review_ready", repo_name)
             let msg = "task: $task_id\nstatus: review_ready\nworktree: $worktree\nbranch: $branch\nartifacts: $artifacts_dir\ndiffstat:\n${if ds.is_empty() { "(no changes)" } else { ds }}"
             return RunSummary { exit_code: EXIT_OK, task_id: task_id.clone(), status: "review_ready", message: msg }
         }
@@ -750,13 +829,14 @@ pub fn execute_queued_task(
         }
         let err_summary = "verification step '$fail_name' failed after $attempt attempt(s)"
         store.transition(task_id, .Failed, "gate_failed", "{\"step\":${json_escape(fail_name)},\"attempt\":$attempt}", err_summary, now_ms())?
+        send_ntfy_if_configured(mut store, zero_cfg, task_id, "failed", repo_name)
         let msg = "task: $task_id\nstatus: failed\nfailed_step: $fail_name\nworktree: $worktree\nbranch: $branch\nartifacts: $artifacts_dir\ndiffstat:\n${if ds.is_empty() { "(no changes)" } else { ds }}"
         return RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: "failed", message: msg }
     }
     RunSummary { exit_code: EXIT_FAILED, task_id: task_id.clone(), status: state_name(cur_state), message: "unexpected loop exit" }
 }
 
-pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { ZeroError } {
+pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, http.Client } fails { ZeroError } {
     let zero_cfg = load_zero_config()?
     let wenv = capture_worker_env()?
     let lock = acquire_instance_lock(zero_cfg.data_dir)?
@@ -767,6 +847,101 @@ pub fn run_task(repo_arg: str, prompt: str) -> RunSummary needs { std.sys.Fs, st
     boot_recover(mut store)?
     let sub = submit_task_unlocked(mut store, zero_cfg, repo_arg, prompt)?
     execute_queued_task(mut store, db_path, zero_cfg, wenv, sub.task_id)?
+}
+
+pub fn retry_task_unlocked(mut store: Store, task_id: str) -> SubmittedTask needs { std.sys.Fs, std.sys.Clock } fails { ZeroError } {
+    store.retry_failed_task(task_id, now_ms())?
+    SubmittedTask { task_id: task_id.clone(), status: "queued" }
+}
+
+pub fn retry_task(task_id: str) -> RunSummary needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client } fails { ZeroError } {
+    let zero_cfg = load_zero_config()?
+    let wenv = capture_worker_env()?
+    let lock = acquire_instance_lock(zero_cfg.data_dir)?
+    defer lock.release()
+    let db_path = std.path.join(zero_cfg.data_dir, "zero.db")
+    let store = Store.open(db_path)?
+    defer store.close()
+    boot_recover(mut store)?
+    let sub = retry_task_unlocked(mut store, task_id)?
+    execute_queued_task(mut store, db_path, zero_cfg, wenv, sub.task_id)?
+}
+
+pub fn init_repo(repo_arg: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ZeroError } {
+    let repo_realpath = resolve_repo_root(repo_arg)?
+    let zero_dir = std.path.join(repo_realpath, ".zero")
+    let cfg_file = std.path.join(zero_dir, "factory.yaml")
+    let exists = std.sys.Fs.exists(cfg_file) catch {
+        e => fail env_err("failed to stat ${e.path}"),
+    }
+    if exists {
+        fail env_err("$cfg_file already exists; refusing to overwrite")
+    }
+    std.sys.Fs.make_dir_all(zero_dir) catch {
+        e => fail env_err("failed to create ${e.path}"),
+    }
+    std.sys.write_text(cfg_file, FACTORY_TEMPLATE) catch {
+        e => fail env_err("failed to write ${e.path}"),
+    }
+    "created $cfg_file\nnext: edit verify commands, then run: zero run $repo_realpath \"<task>\"\n"
+}
+
+pub fn promote_repo_file_with_data_dir(
+    data_dir: str,
+    repo_arg: str,
+    file_arg: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ZeroError } {
+    let target_name = validate_promote_target(file_arg)?
+    let repo_realpath = resolve_repo_root(repo_arg)?
+    let rhash = repo_hash8(repo_realpath)
+    let prop_path = repo_proposed_path(data_dir, rhash, target_name)
+    let prop_exists = std.sys.Fs.exists(prop_path) catch {
+        e => fail env_err("failed to stat ${e.path}"),
+    }
+    if !prop_exists {
+        fail env_err("no proposed lessons found at $prop_path")
+    }
+    let proposal = std.sys.Fs.read_text(prop_path) catch {
+        std.sys.IoError { path: p, .. } => fail env_err("failed to read $p"),
+        Malformed { .. } => fail env_err("$prop_path is not valid UTF-8"),
+    }
+    if proposal.trim().is_empty() {
+        fail env_err("proposed lessons file $prop_path is empty")
+    }
+    let target_path = std.path.join(repo_realpath, target_name)
+    let target_exists = std.sys.Fs.exists(target_path) catch {
+        e => fail env_err("failed to stat ${e.path}"),
+    }
+    let existing = if target_exists {
+        std.sys.Fs.read_text(target_path) catch {
+            std.sys.IoError { path: p, .. } => fail env_err("failed to read $p"),
+            Malformed { .. } => fail env_err("$target_path is not valid UTF-8"),
+        }
+    } else {
+        ""
+    }
+    let merged = merge_lesson_markers(existing, proposal)?
+    std.sys.write_text(target_path, merged) catch {
+        e => fail env_err("failed to write ${e.path}"),
+    }
+    // Clear or regenerate proposal so promoted lessons are not proposed again.
+    let db_path = std.path.join(data_dir, "zero.db")
+    if target_name == "AGENTS.md" && (std.sys.Fs.exists(db_path) catch { std.sys.IoError { .. } => false }) {
+        let store = Store.open(db_path)?
+        let regen_res = try refresh_proposed_lessons(mut store, data_dir, repo_realpath, rhash, "AGENTS.md")
+        store.close()
+        regen_res?
+    } else {
+        std.sys.write_text(prop_path, "") catch {
+            e => fail env_err("failed to clear ${e.path}"),
+        }
+    }
+    "promoted $prop_path -> $target_path\n"
+}
+
+pub fn promote_repo_file(file_arg: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ZeroError } {
+    let zero_cfg = load_zero_config()?
+    promote_repo_file_with_data_dir(zero_cfg.data_dir, ".", file_arg)?
 }
 
 pub fn approve_task_unlocked(mut store: Store, task_id: str) -> str needs { std.sys.Host } fails { ZeroError } {

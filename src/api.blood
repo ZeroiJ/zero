@@ -9,6 +9,7 @@ pub const ROUTE_TASK_CREATE: u32 = 6
 pub const ROUTE_TASK_APPROVE: u32 = 7
 pub const ROUTE_TASK_REJECT: u32 = 8
 pub const ROUTE_TASK_CANCEL: u32 = 9
+pub const ROUTE_TASK_RETRY: u32 = 10
 
 pub const MAX_API_EVENTS: u64 = 50
 
@@ -58,6 +59,8 @@ fn map_zero_err_status(err: ZeroError) -> u16 {
         return 404
     }
     if m.contains("expected 'review_ready'")
+        || m.contains("expected 'failed'")
+        || m.contains("not in state 'failed'")
         || m.contains("already terminal")
         || m.contains("uncommitted changes")
         || m.contains("moved from")
@@ -187,6 +190,7 @@ pub fn register_api_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(.Post, "/api/tasks/{id}/approve", ROUTE_TASK_APPROVE)?
     b.add(.Post, "/api/tasks/{id}/reject", ROUTE_TASK_REJECT)?
     b.add(.Post, "/api/tasks/{id}/cancel", ROUTE_TASK_CANCEL)?
+    b.add(.Post, "/api/tasks/{id}/retry", ROUTE_TASK_RETRY)?
 }
 
 pub service ZeroApiCtx {
@@ -286,6 +290,12 @@ pub fn handle_api_request(
         }
         return json_ok_raw(200, "{\"id\":${json_escape(tid)},\"message\":${json_escape(msg.trim())}}")
     }
+    if rid == ROUTE_TASK_RETRY {
+        let sub = retry_task_unlocked(mut store, tid) catch {
+            e => return zero_err_response(e),
+        }
+        return json_ok_raw(200, "{\"id\":${json_escape(sub.task_id)},\"status\":${json_escape(sub.status)}}")
+    }
     json_err_response(404, "not found")
 }
 
@@ -296,7 +306,9 @@ pub layer ZeroApp: http.App needs { ZeroApiCtx, std.sys.Host } {
     fn handle(mut req: http.Request) -> http.Response {
         let cfg = ZeroApiCtx.config()
         let resp = handle_api_request(req, cfg)
-        if req.route_id() == ROUTE_TASK_CREATE && resp.status == 201 {
+        if (req.route_id() == ROUTE_TASK_CREATE && resp.status == 201)
+            || (req.route_id() == ROUTE_TASK_RETRY && resp.status == 200)
+        {
             ZeroApiCtx.notify_worker()
         }
         resp
@@ -309,7 +321,7 @@ fn daemon_worker_loop(
     wenv: WorkerEnv,
     stopping: std.sync.Shared<std.sync.Atomic<bool>>,
     wake_rx: std.sync.Channel<u8>,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
     loop {
         let stop_now = std.sync.Shared.with(stopping) { flag => flag.load(.Acquire) }
         if stop_now {
@@ -392,6 +404,8 @@ pub layer LiveCtx(data_dir: str, api_port: u16, api_token: std.Redacted<str>, wo
             agy_model: agy_model.clone(),
             api_port: api_port,
             api_token: std.Redacted.new(api_token.expose().to_owned()),
+            ntfy_url: "",
+            ntfy_topic: std.Redacted.new(""),
         }
     }
     fn notify_worker() {
@@ -399,7 +413,7 @@ pub layer LiveCtx(data_dir: str, api_port: u16, api_token: std.Redacted<str>, wo
     }
 }
 
-pub fn run_daemon() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+pub fn run_daemon() -> u8 needs { std.sys.Host, std.tasks.Tasks, http.Client } {
     let zero_cfg = load_zero_config() catch {
         e => {
             std.sys.Stdio.eprintln("error: ${e.msg}")

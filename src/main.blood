@@ -5,8 +5,11 @@ usage: zero <command> [args]
 
 commands:
   daemon                    Run foreground daemon with authenticated loopback HTTP API
+  init [<repo>]             Create .zero/factory.yaml in repo (default: .) without overwriting
   run [--detach] <repo> <prompt>
                             Run a task in an isolated worktree (routes through daemon if running)
+  retry [--detach] <id>     Requeue and re-run a failed task, reusing its worktree and branch
+  promote <file>            Merge proposed lessons into AGENTS.md or SKILL.md inside markers
   status [<id>]             Show task status (or list all tasks)
   list                      List all tasks
   diff <id>                 Print diff.patch for a task
@@ -40,6 +43,90 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client, std.tas
             EXIT_OK
         },
         "daemon" => run_daemon(),
+        "init" => {
+            if args.len() > 2 {
+                std.sys.Stdio.eprintln("usage: zero init [<repo>]")
+                return EXIT_ENV_ERROR
+            }
+            let repo_arg = if args.len() == 2 { args[1] } else { "." }
+            match try init_repo(repo_arg) {
+                .Ok(s) => {
+                    write_out(s)
+                    EXIT_OK
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    e.code
+                },
+            }
+        },
+        "retry" => {
+            let detach = args.len() >= 2 && args[1] == "--detach"
+            let id_idx: u64 = if detach { 2 } else { 1 }
+            if args.len() != id_idx + 1 {
+                std.sys.Stdio.eprintln("usage: zero retry [--detach] <id>")
+                return EXIT_ENV_ERROR
+            }
+            let tid = args[id_idx]
+            match try load_zero_config() {
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    return e.code
+                },
+                .Ok(cfg) => {
+                    match try probe_daemon(cfg) {
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("error: ${e.msg}")
+                            return e.code
+                        },
+                        .Ok(true) => {
+                            match try client_retry_via_daemon(cfg, tid, detach) {
+                                .Ok(sum) => {
+                                    write_out("${sum.message}\n")
+                                    return sum.exit_code
+                                },
+                                .Err(e) => {
+                                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                                    return e.code
+                                },
+                            }
+                        },
+                        .Ok(false) => {
+                            if detach {
+                                std.sys.Stdio.eprintln("error: --detach requires a running zero daemon")
+                                return EXIT_ENV_ERROR
+                            }
+                        },
+                    }
+                },
+            }
+            match try retry_task(tid) {
+                .Ok(sum) => {
+                    write_out("${sum.message}\n")
+                    sum.exit_code
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    e.code
+                },
+            }
+        },
+        "promote" => {
+            if args.len() != 2 {
+                std.sys.Stdio.eprintln("usage: zero promote <AGENTS.md|SKILL.md>")
+                return EXIT_ENV_ERROR
+            }
+            match try promote_repo_file(args[1]) {
+                .Ok(s) => {
+                    write_out(s)
+                    EXIT_OK
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    e.code
+                },
+            }
+        },
         "run" => {
             let detach = args.len() >= 2 && args[1] == "--detach"
             let start_idx: u64 = if detach { 2 } else { 1 }
@@ -285,8 +372,9 @@ pub fn main() -> u8 {
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
-        http.LiteralLookup,
-        tls.Disabled,
+        http.DnsLookup,
+        tls.awslc.Sys,
+        tls.awslc.Live,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
         dispatch(std.os.args())

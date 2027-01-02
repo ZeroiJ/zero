@@ -80,31 +80,10 @@ pub fn api_get_json(cfg: ZeroConfig, path: str) -> (u16, str) needs { http.Clien
     (resp.status, text)
 }
 
-pub fn client_run_via_daemon(
+pub fn client_poll_task(
     cfg: ZeroConfig,
-    repo: str,
-    prompt: str,
-    detach: bool,
+    task_id: str,
 ) -> RunSummary needs { http.Client, std.sys.Clock } fails { ZeroError } {
-    let body = "{\"repo\":${json_escape(repo)},\"prompt\":${json_escape(prompt)}}"
-    let (status, resp_text) = api_post_json(cfg, "/api/tasks", body)?
-    if status != 201 {
-        let code: u8 = if status >= 400 && status < 500 { EXIT_ENV_ERROR } else { EXIT_FAILED }
-        fail ZeroError { code: code, msg: api_extract_error(resp_text) }
-    }
-    let cur = std.json.Cursor.new(std.bytes.of_str(resp_text).view_of())
-    let task_id = (cur.opt_str("id") catch { std.json.Bad { .. } => .None }) ?? ""
-    if task_id.is_empty() {
-        fail fail_err("daemon returned 201 without task id")
-    }
-    if detach {
-        return RunSummary {
-            exit_code: EXIT_OK,
-            task_id: task_id.clone(),
-            status: "queued",
-            message: "task: $task_id\nstatus: queued",
-        }
-    }
     loop {
         let (st, text) = api_get_json(cfg, "/api/tasks/$task_id")?
         if st != 200 {
@@ -130,6 +109,55 @@ pub fn client_run_via_daemon(
         }
         std.time.sleep(std.time.millis(250))
     }
+}
+
+pub fn client_run_via_daemon(
+    cfg: ZeroConfig,
+    repo: str,
+    prompt: str,
+    detach: bool,
+) -> RunSummary needs { http.Client, std.sys.Clock } fails { ZeroError } {
+    let body = "{\"repo\":${json_escape(repo)},\"prompt\":${json_escape(prompt)}}"
+    let (status, resp_text) = api_post_json(cfg, "/api/tasks", body)?
+    if status != 201 {
+        let code: u8 = if status >= 400 && status < 500 { EXIT_ENV_ERROR } else { EXIT_FAILED }
+        fail ZeroError { code: code, msg: api_extract_error(resp_text) }
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(resp_text).view_of())
+    let task_id = (cur.opt_str("id") catch { std.json.Bad { .. } => .None }) ?? ""
+    if task_id.is_empty() {
+        fail fail_err("daemon returned 201 without task id")
+    }
+    if detach {
+        return RunSummary {
+            exit_code: EXIT_OK,
+            task_id: task_id.clone(),
+            status: "queued",
+            message: "task: $task_id\nstatus: queued",
+        }
+    }
+    client_poll_task(cfg, task_id)?
+}
+
+pub fn client_retry_via_daemon(
+    cfg: ZeroConfig,
+    task_id: str,
+    detach: bool,
+) -> RunSummary needs { http.Client, std.sys.Clock } fails { ZeroError } {
+    let (status, resp_text) = api_post_json(cfg, "/api/tasks/$task_id/retry", "{}")?
+    if status < 200 || status >= 300 {
+        let code: u8 = if status >= 400 && status < 500 { EXIT_ENV_ERROR } else { EXIT_FAILED }
+        fail ZeroError { code: code, msg: api_extract_error(resp_text) }
+    }
+    if detach {
+        return RunSummary {
+            exit_code: EXIT_OK,
+            task_id: task_id.clone(),
+            status: "queued",
+            message: "task: $task_id\nstatus: queued",
+        }
+    }
+    client_poll_task(cfg, task_id)?
 }
 
 pub fn client_action_via_daemon(
