@@ -8,7 +8,7 @@
 
 Zero takes a task for a git repository, runs a headless coding agent inside a sandboxed worktree, enforces the repository's verification gate, retries with feedback, and stops for a human `approve` or `reject`. State lives locally in SQLite; project memory lives in [Etch](https://tryetch.site). No cloud telemetry, no paid-only dependencies, no Chromium.
 
-> **Status:** `zero-core` v0, v0.1a (planner + read-only explorer), v0.1b (`zero daemon` + authenticated loopback HTTP API), v0.1c (`init`, `retry`, `promote`, `ntfy`), v0.1d (optional browser evidence block), v0.1e (single-worker trust-boundary hardening), and v0.1f (`inbox` + `rework`) are implemented and verified. Live `opencode` (`opencode/deepseek-v4.1-flash-free`) passed both the v0 smoke test and the v0.1a planner smoke test (`plan_ready`); `agy` requires `agy login` before it can act as a fallback.
+> **Status:** `zero-core` v0, v0.1a (planner + read-only explorer), v0.1b (`zero daemon` + authenticated loopback HTTP API), v0.1c (`init`, `retry`, `promote`, `ntfy`), v0.1d (optional browser evidence block), v0.1e (single-worker trust-boundary hardening), v0.1f (`inbox` + `rework`), and v0.1g (`doctor` + smart `init`) are implemented and verified. Live `opencode` (`opencode/deepseek-v4.1-flash-free`) passed both the v0 smoke test and the v0.1a planner smoke test (`plan_ready`); `agy` requires `agy login` before it can act as a fallback.
 
 ## What v0 does
 
@@ -70,11 +70,14 @@ blood test --show-output
 blood build -o ~/.local/bin/zero
 ```
 
-Initialize `.zero/factory.yaml` in a repo (refuses to overwrite; never auto-commits):
+Initialize `.zero/factory.yaml` in a repo (auto-detects Blood, Rust, Go, Node.js, or Python with generic fallback; refuses to overwrite; never auto-commits), then check your environment read-only:
 
 ```sh
 zero init [/path/to/repo]
+zero doctor [/path/to/repo]
 ```
+
+`zero doctor` never runs repo `verify:` commands, never writes state or SQLite, never prints secrets (`api.token`, `ntfy.topic`), and does not test provider logins (no quota consumed). It exits `0` when there are no `fail:` lines (warnings allowed) and `3` otherwise.
 
 Run from a repository that has a `.zero/factory.yaml`:
 

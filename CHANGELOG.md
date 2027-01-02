@@ -4,6 +4,14 @@ All notable changes to Zero are recorded in this file.
 
 ## [Unreleased]
 
+## [v0.1g] - 2027-01-02
+
+### Added
+- `zero doctor [<repo>]`: read-only check of `git`, `bwrap`, `etch`, optional `blood-browser`, `opencode`/`agy` (fails if neither found; never checks login/quota), `ZERO_UNSANDBOXED=1`, user config validity and `0600` mode via `std.sys.Fs.lstat` (secrets never printed), `data_dir`, and optional repo `.zero/factory.yaml` (never runs `verify:` commands; exits `0` without failures, `3` on any `fail:`).
+- Smarter `zero init [<repo>]`: auto-detects verify commands from root markers (`package.blood`, `Cargo.toml`, `go.mod`, `package.json` `scripts.build`/`scripts.test`, `pyproject.toml`/`setup.py`/`pytest.ini`, else generic `FACTORY_TEMPLATE`), prints detected stack/commands, validates generated YAML via `parse_factory_yaml`, still refuses overwrite (exit `3`) and never auto-commits.
+- Unit/integration tests for all detected stacks, marker priority, `package.json` script variants, generic fallback, and `doctor` failure/warning/secret/no-exec cases (`32/32` tests).
+- Updated `--help`, `README.md`, `docs/ONBOARDING.md` (refreshed stale status and command list), and `docs/zero_ade_solutions.md`.
+
 ## [v0.1f] - 2027-01-02
 
 ### Added

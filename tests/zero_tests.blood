@@ -1503,3 +1503,193 @@ test "rework validation, stale receipt removal, prompt injection, and API status
         }
     }
 }
+
+test "smart init detects stacks by priority and generates valid factory yaml" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zero-smart-init-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        // 1. Blood
+        let r_blood = std.path.join(root, "blood-app")
+        std.sys.Fs.make_dir_all(r_blood)?
+        std.sys.write_text(std.path.join(r_blood, "package.blood"), "Package {}\n")?
+        std.sys.write_text(std.path.join(r_blood, "Cargo.toml"), "[package]\n")?
+        let (s1, y1) = detect_factory_template(r_blood)
+        assert s1 == "Blood"
+        let p1 = parse_factory_yaml(y1)?
+        assert p1.verify.len() == 2 && p1.verify[0].run == "blood check" && p1.verify[1].run == "blood test"
+
+        // 2. Rust (beats Go)
+        let r_rust = std.path.join(root, "rust-app")
+        std.sys.Fs.make_dir_all(r_rust)?
+        std.sys.write_text(std.path.join(r_rust, "Cargo.toml"), "[package]\n")?
+        std.sys.write_text(std.path.join(r_rust, "go.mod"), "module x\n")?
+        let (s2, y2) = detect_factory_template(r_rust)
+        assert s2 == "Rust"
+        let p2 = parse_factory_yaml(y2)?
+        assert p2.verify.len() == 2 && p2.verify[0].run == "cargo build" && p2.verify[1].run == "cargo test"
+
+        // 3. Go (beats package.json)
+        let r_go = std.path.join(root, "go-app")
+        std.sys.Fs.make_dir_all(r_go)?
+        std.sys.write_text(std.path.join(r_go, "go.mod"), "module x\n")?
+        std.sys.write_text(std.path.join(r_go, "package.json"), "{\"scripts\":{\"test\":\"vitest\"}}\n")?
+        let (s3, y3) = detect_factory_template(r_go)
+        assert s3 == "Go"
+        let p3 = parse_factory_yaml(y3)?
+        assert p3.verify[0].run == "go build ./..." && p3.verify[1].run == "go test ./..."
+
+        // 4a. Node.js with build + test
+        let r_node = std.path.join(root, "node-app")
+        std.sys.Fs.make_dir_all(r_node)?
+        std.sys.write_text(std.path.join(r_node, "package.json"), "{\"scripts\":{\"build\":\"vite build\",\"test\":\"vitest\"}}\n")?
+        let (s4a, y4a) = detect_factory_template(r_node)
+        assert s4a == "Node.js"
+        let p4a = parse_factory_yaml(y4a)?
+        assert p4a.verify.len() == 2 && p4a.verify[0].run == "npm run build" && p4a.verify[1].run == "npm test"
+
+        // 4b. Node.js with test only
+        let r_node_t = std.path.join(root, "node-test-only")
+        std.sys.Fs.make_dir_all(r_node_t)?
+        std.sys.write_text(std.path.join(r_node_t, "package.json"), "{\"scripts\":{\"test\":\"node --test\",\"build\":\"  \"}}\n")?
+        let (s4b, y4b) = detect_factory_template(r_node_t)
+        assert s4b == "Node.js"
+        let p4b = parse_factory_yaml(y4b)?
+        assert p4b.verify.len() == 1 && p4b.verify[0].run == "npm test"
+
+        // 4c. Node.js with no scripts -> generic fallback
+        let r_node_empty = std.path.join(root, "node-empty")
+        std.sys.Fs.make_dir_all(r_node_empty)?
+        std.sys.write_text(std.path.join(r_node_empty, "package.json"), "{\"name\":\"empty\"}\n")?
+        let (s4c, y4c) = detect_factory_template(r_node_empty)
+        assert s4c == "generic"
+        assert y4c == FACTORY_TEMPLATE
+
+        // 5. Python (pyproject.toml / setup.py / pytest.ini)
+        let r_py = std.path.join(root, "py-app")
+        std.sys.Fs.make_dir_all(r_py)?
+        std.sys.write_text(std.path.join(r_py, "pytest.ini"), "[pytest]\n")?
+        let (s5, y5) = detect_factory_template(r_py)
+        assert s5 == "Python"
+        let p5 = parse_factory_yaml(y5)?
+        assert p5.verify.len() == 1 && p5.verify[0].run == "python3 -m pytest"
+
+        // 6. Generic fallback
+        let r_gen = std.path.join(root, "generic-app")
+        std.sys.Fs.make_dir_all(r_gen)?
+        let (s6, y6) = detect_factory_template(r_gen)
+        assert s6 == "generic"
+        assert parse_factory_yaml(y6)?.verify.len() == 2
+    }
+}
+
+test "zero doctor checks tools, config, secrets, optional deps, and repo without running verify" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zero-doctor-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let bin = std.path.join(root, "bin")
+        let repo = std.path.join(root, "repo")
+        let nonrepo = std.path.join(root, "plain")
+        let data = std.path.join(root, "data")
+        let cfg_p = std.path.join(root, "config.yaml")
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".zero"))?
+        std.sys.Fs.make_dir_all(nonrepo)?
+        std.sys.Fs.make_dir_all(data)?
+
+        // Fake executables in isolated bin dir (including git symlink/wrapper so resolve_repo_root works).
+        sh_ok(bin, "ln -s \"$$(command -v git)\" git && for t in bwrap etch opencode; do printf '#!/bin/sh\\nexit 0\\n' > \"$$t\"; chmod +x \"$$t\"; done")?
+        let marker = std.path.join(root, "verify-ran.txt")
+        sh_ok(repo, "git init -b main && git config user.email t@e && git config user.name test")?
+        std.sys.write_text(std.path.join(repo, ".zero/factory.yaml"), """
+version: 1
+verify:
+  - name: sentinel
+    run: "touch $marker"
+workers: [opencode]
+""")?
+        let api_secret = "SUPER_SECRET_API_TOKEN_999"
+        let ntfy_secret = "SUPER_SECRET_NTFY_TOPIC_888"
+        std.sys.write_text(cfg_p, """
+data_dir: $data
+api:
+  port: 7777
+  token: "$api_secret"
+ntfy:
+  url: "https://ntfy.sh"
+  topic: "$ntfy_secret"
+""")?
+        sh_ok(root, "chmod 600 config.yaml")?
+
+        let wenv_ok = WorkerEnv {
+            home: root.clone(), path: bin.clone(), unsandboxed: false, blood_browser_bin: "",
+            opencode_bin: "", agy_bin: "", fake_worker_bin: "", etch_bin: "etch", etch_db: "",
+        }
+        // Valid repo + env, missing optional blood-browser -> warn + exit 0; secrets hidden; verify NOT executed.
+        let d_ok = run_doctor_with_env(wenv_ok, cfg_p, data, .Some(repo.clone()))
+        assert d_ok.exit_code == EXIT_OK
+        assert d_ok.report.contains("warn: blood-browser not found")
+        assert d_ok.report.contains("ok: user config mode is 0600")
+        assert d_ok.report.contains("ok: api.token configured (value hidden)")
+        assert d_ok.report.contains("ok: ntfy configured")
+        assert d_ok.report.contains("ok: verify commands: sentinel (not executed)")
+        assert !d_ok.report.contains(api_secret)
+        assert !d_ok.report.contains(ntfy_secret)
+        assert !std.sys.Fs.exists(marker)?
+
+        // Missing user config -> warn + exit 0.
+        let d_nocfg = run_doctor_with_env(wenv_ok, std.path.join(root, "missing.yaml"), data, .Some(repo.clone()))
+        assert d_nocfg.exit_code == EXIT_OK
+        assert d_nocfg.report.contains("warn: user config not found")
+
+        // Explicit non-repo arg -> exit 3.
+        let d_nonrepo = run_doctor_with_env(wenv_ok, cfg_p, data, .Some(nonrepo.clone()))
+        assert d_nonrepo.exit_code == EXIT_ENV_ERROR
+
+        // Missing factory.yaml -> exit 3 with zero init hint.
+        let repo_nofac = std.path.join(root, "nofac")
+        std.sys.Fs.make_dir_all(repo_nofac)?
+        sh_ok(repo_nofac, "git init -b main && git config user.email t@e && git config user.name test")?
+        let d_nofac = run_doctor_with_env(wenv_ok, cfg_p, data, .Some(repo_nofac))
+        assert d_nofac.exit_code == EXIT_ENV_ERROR
+        assert d_nofac.report.contains("zero init")
+
+        // Invalid user config -> exit 3.
+        let bad_cfg = std.path.join(root, "bad.yaml")
+        std.sys.write_text(bad_cfg, "api: [not, a, map]\n")?
+        let d_badcfg = run_doctor_with_env(wenv_ok, bad_cfg, data, .Some(repo.clone()))
+        assert d_badcfg.exit_code == EXIT_ENV_ERROR
+
+        // Missing required tool (no bwrap, not unsandboxed) -> exit 3.
+        let bin_min = std.path.join(root, "bin-min")
+        std.sys.Fs.make_dir_all(bin_min)?
+        sh_ok(bin_min, "ln -s \"$$(command -v git)\" git && printf '#!/bin/sh\\nexit 0\\n' > etch && printf '#!/bin/sh\\nexit 0\\n' > opencode && chmod +x etch opencode")?
+        let wenv_nobwrap = WorkerEnv {
+            home: root.clone(), path: bin_min, unsandboxed: false, blood_browser_bin: "",
+            opencode_bin: "", agy_bin: "", fake_worker_bin: "", etch_bin: "etch", etch_db: "",
+        }
+        let d_nobwrap = run_doctor_with_env(wenv_nobwrap, cfg_p, data, .Some(repo.clone()))
+        assert d_nobwrap.exit_code == EXIT_ENV_ERROR
+        assert d_nobwrap.report.contains("fail: bwrap not found")
+
+        // ZERO_UNSANDBOXED=1 warns loudly and bypasses missing bwrap failure.
+        let wenv_uns = WorkerEnv {
+            home: root.clone(), path: wenv_nobwrap.path.clone(), unsandboxed: true, blood_browser_bin: "",
+            opencode_bin: "", agy_bin: "", fake_worker_bin: "", etch_bin: "etch", etch_db: "",
+        }
+        let d_uns = run_doctor_with_env(wenv_uns, cfg_p, data, .Some(repo.clone()))
+        assert d_uns.exit_code == EXIT_OK
+        assert d_uns.report.contains("warn: ZERO_UNSANDBOXED=1")
+
+        // Default repo arg (".") runs repo check if cwd is a git repo, or skips cleanly (exit 0) otherwise.
+        let d_skip = run_doctor_with_env(wenv_ok, cfg_p, data, .None)
+        if (try resolve_repo_root(".")).is_err() {
+            assert d_skip.exit_code == EXIT_OK
+            assert d_skip.report.contains("repo check skipped")
+        } else {
+            assert d_skip.report.contains("ok: repo valid") || d_skip.report.contains("zero init")
+        }
+    }
+}
