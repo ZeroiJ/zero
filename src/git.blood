@@ -188,6 +188,61 @@ pub fn write_diff_patch(worktree_dir: str, base_commit: str, patch_path: str) ->
     generate_diffstat(worktree_dir, base_commit)?
 }
 
+pub struct CanonicalDiff {
+    pub sha256: str,
+    pub files: Vec<str>,
+}
+
+/// Compute the canonical diff hash and touched file list matching what `git add -A` would commit
+/// relative to `base_commit`, without modifying the worktree's real git index.
+pub fn compute_canonical_diff(
+    worktree_dir: str,
+    base_commit: str,
+    tmp_index_path: str,
+) -> CanonicalDiff needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
+    if base_commit.trim().is_empty() {
+        fail env_err("missing base_commit for canonical diff")
+    }
+    let idx_dir = std.path.parent(tmp_index_path) catch { NotFound { .. } => fail env_err("bad tmp index path") }
+    std.sys.Fs.make_dir_all(idx_dir) catch { e => fail fail_err("failed to create ${e.path}") }
+
+    let diff_args = Vec.new<str>()
+    diff_args.push("-c")
+    diff_args.push("set -eu; idx=\"$$1\"; base=\"$$2\"; trap 'rm -f \"$$idx\"' EXIT; rm -f \"$$idx\"; GIT_INDEX_FILE=\"$$idx\" git read-tree HEAD; GIT_INDEX_FILE=\"$$idx\" git add -A; GIT_INDEX_FILE=\"$$idx\" git diff --cached --binary --no-color --no-ext-diff \"$$base\"")
+    diff_args.push("--")
+    diff_args.push(tmp_index_path.clone())
+    diff_args.push(base_commit.clone())
+    let diff_res = run_proc("/bin/sh", diff_args, worktree_dir, .None, 60, "", false)?
+    if diff_res.timed_out || diff_res.exit_code != 0 {
+        let tail = tail_bytes_utf8(diff_res.stderr.trim(), MAX_STDERR_TAIL_BYTES)
+        fail fail_err("canonical git diff failed (exit ${diff_res.exit_code}): $tail")
+    }
+
+    let names_args = Vec.new<str>()
+    names_args.push("-c")
+    names_args.push("set -eu; idx=\"$$1\"; base=\"$$2\"; trap 'rm -f \"$$idx\"' EXIT; rm -f \"$$idx\"; GIT_INDEX_FILE=\"$$idx\" git read-tree HEAD; GIT_INDEX_FILE=\"$$idx\" git add -A; GIT_INDEX_FILE=\"$$idx\" git diff --cached --name-only --no-color --no-ext-diff \"$$base\"")
+    names_args.push("--")
+    names_args.push(tmp_index_path.clone())
+    names_args.push(base_commit.clone())
+    let names_res = run_proc("/bin/sh", names_args, worktree_dir, .None, 60, "", false)?
+    if names_res.timed_out || names_res.exit_code != 0 {
+        let tail = tail_bytes_utf8(names_res.stderr.trim(), MAX_STDERR_TAIL_BYTES)
+        fail fail_err("canonical git diff --name-only failed (exit ${names_res.exit_code}): $tail")
+    }
+
+    let files = Vec.new<str>()
+    for line in names_res.stdout.lines() {
+        let f = line.trim()
+        if !f.is_empty() {
+            files.push(f.clone())
+        }
+    }
+    CanonicalDiff {
+        sha256: sha256_hex(diff_res.stdout),
+        files: files,
+    }
+}
+
 pub fn merge_no_ff(repo_realpath: str, branch: str, message: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ZeroError } {
     let args = Vec.new<str>()
     args.push("merge")

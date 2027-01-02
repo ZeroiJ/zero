@@ -34,6 +34,7 @@ fn map_zero_err_status(err: ZeroError) -> u16 {
         || m.contains("moved from")
         || m.contains("is on branch")
         || m.contains("no diff.patch")
+        || m.contains("refusing to approve")
     {
         return 409
     }
@@ -240,7 +241,7 @@ pub fn handle_api_request(
         return json_ok_raw(200, "{\"id\":${json_escape(tid)},\"artifacts\":${json_escape(info.artifacts_dir)},\"latest\":${json_escape(info.latest_path)},\"tail\":${json_escape(info.tail)}}")
     }
     if rid == ROUTE_TASK_APPROVE {
-        let msg = approve_task_unlocked(mut store, tid) catch {
+        let msg = approve_task_unlocked(mut store, zero_cfg.data_dir, tid) catch {
             e => return zero_err_response(e),
         }
         return json_ok_raw(200, "{\"id\":${json_escape(tid)},\"status\":\"approved\",\"message\":${json_escape(msg.trim())}}")
