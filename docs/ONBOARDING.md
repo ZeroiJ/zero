@@ -33,7 +33,7 @@ Key invariants worth remembering:
 
 | Path | Responsibility |
 |---|---|
-| `src/main.blood` | CLI dispatcher (`run`, `status`, `list`, `diff`, `logs`, `approve`, `reject`, `cancel`) and exit codes |
+| `src/main.blood` | CLI dispatcher (`daemon`, `init`, `run`, `retry`, `promote`, `status`, `list`, `diff`, `logs`, `approve`, `reject`, `cancel`) and exit codes |
 | `src/types.blood` | State machine transitions, backoff math, ANSI stripping, feedback tail, memory cap, retro/lesson normalization |
 | `src/config.blood` | `.zero/factory.yaml` + optional `~/.config/zero/config.yaml`, env overrides |
 | `src/db.blood` | `bsqlite` store: schema, write-ahead events, recovery, backoff state, lesson dedupe, lock |
@@ -41,7 +41,7 @@ Key invariants worth remembering:
 | `src/git.blood` | Base repo inspection, worktree/branch create/remove, diff, merge |
 | `src/etch.blood` | `etch search` pre-flight and `etch save` post-flight wrappers |
 | `src/adapters.blood` | `opencode` / `agy` invocations, JSON parsing, `bwrap` profile, Blood Browser mount |
-| `src/pipeline.blood` | The task loop: prompt composition, worker attempts, fallback, gate, feedback retry, retro/lesson, review lifecycle |
+| `src/pipeline.blood` | The task loop: prompt composition, worker attempts, fallback, gate, feedback retry, retro/lesson/proposal, `init`/`promote`/`retry`, `ntfy`, review lifecycle |
 | `src/api.blood` | `zero daemon`, loop/unblock/recovery, authenticated loopback HTTP API (`pkg/http`) |
 | `src/client.blood` | Loopback HTTP client for CLI daemon routing (`run`/`--detach`, `approve`, `reject`, `cancel`) |
 | `ops/` | Reference `zero-daemon.service` and `logind-zero.conf` examples (not installed automatically) |

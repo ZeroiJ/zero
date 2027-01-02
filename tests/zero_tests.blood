@@ -516,6 +516,8 @@ layer TestApiCtx(data_dir: str, token: std.Redacted<str>): ZeroApiCtx {
             agy_model: "",
             api_port: 7777,
             api_token: std.Redacted.new(token.expose().to_owned()),
+            ntfy_url: "",
+            ntfy_topic: std.Redacted.new(""),
         }
     }
     fn notify_worker() {}
@@ -596,6 +598,301 @@ verify:
             assert r_cancel.status == 200
             let r_cancel_again = http.call_req(http.TestReq.post("/api/tasks/api1/cancel").host("127.0.0.1:7777").bearer("test-secret-token"), cfg_lim)
             assert r_cancel_again.status == 409
+            // Retry API: 404 missing, 409 non-failed (cancelled), 200 failed -> queued
+            let r_retry_404 = http.call_req(http.TestReq.post("/api/tasks/missing/retry").host("127.0.0.1:7777").bearer("test-secret-token"), cfg_lim)
+            assert r_retry_404.status == 404
+            let r_retry_409 = http.call_req(http.TestReq.post("/api/tasks/api1/retry").host("127.0.0.1:7777").bearer("test-secret-token"), cfg_lim)
+            assert r_retry_409.status == 409
+            let st2 = Store.open(db_p)?
+            let seed_f = try {
+                st2.create_task("apif", repo, repo_hash8(repo), "fail me", "main", "abc", "zero/apif", "/wt/apif", 2, 1001)?
+                st2.transition("apif", .Running, "run", "{}", "", 1002)?
+                st2.transition("apif", .Failed, "boom", "{}", "gate fail", 1003)?
+                ()
+            }
+            st2.close()
+            seed_f?
+            let r_retry_ok = http.call_req(http.TestReq.post("/api/tasks/apif/retry").host("127.0.0.1:7777").bearer("test-secret-token"), cfg_lim)
+            assert r_retry_ok.status == 200
+            assert std.text.from_utf8_lossy(r_retry_ok.body.view_of()).contains("\"status\":\"queued\"")
         }
+    }
+}
+
+test "init_repo creates template, refuses overwrite, resolves subdir, rejects non-repo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zero-init-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let repo = std.path.join(root, "repo")
+        let sub = std.path.join(repo, "a/b")
+        let nonrepo = std.path.join(root, "plain")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(nonrepo)?
+        sh_ok(repo, "git init -b main && git config user.email t@e && git config user.name test")?
+
+        let msg = init_repo(sub)?
+        let cfg_file = std.path.join(repo, ".zero/factory.yaml")
+        assert std.sys.Fs.exists(cfg_file)?
+        assert std.sys.Fs.read_text(cfg_file)? == FACTORY_TEMPLATE
+        assert msg.contains(cfg_file)
+        assert msg.contains("next:")
+        // Never auto-commits.
+        assert is_repo_dirty(repo)?
+
+        // Existing config untouched, refused with exit 3.
+        std.sys.write_text(cfg_file, "# custom\n")?
+        let dup = try init_repo(repo)
+        assert dup.is_err()
+        if dup is .Err(e) {
+            assert e.code == EXIT_ENV_ERROR
+        }
+        assert std.sys.Fs.read_text(cfg_file)? == "# custom\n"
+
+        // Non-repo arg rejected with exit 3.
+        let bad = try init_repo(nonrepo)
+        assert bad.is_err()
+        if bad is .Err(e) {
+            assert e.code == EXIT_ENV_ERROR
+        }
+    }
+}
+
+test "retry_failed_task resets state and preserves metadata without loosening transitions" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            assert !can_transition(.Failed, .Queued)
+            assert !can_transition(.Failed, .Cancelled)
+            assert !can_transition(.Failed, .Approved)
+
+            let tmp = std.r#test.TempDir.with_prefix("zero-retry-")?
+            defer tmp.close_quiet()
+            let store = Store.open(std.path.join(tmp.path(), "zero.db"))?
+            defer store.close()
+
+            store.create_task("rf1", "/repo", "aabbccdd", "fix it", "main", "base123", "zero/rf1", "/wt/rf1", 3, 1000)?
+            // Non-failed states are refused.
+            let bad_q = try store.retry_failed_task("rf1", 1010)
+            assert bad_q.is_err()
+            if bad_q is .Err(e) { assert e.code == EXIT_ENV_ERROR }
+            let bad_missing = try store.retry_failed_task("nope", 1010)
+            assert bad_missing.is_err()
+            if bad_missing is .Err(e) { assert e.code == EXIT_ENV_ERROR }
+
+            store.transition("rf1", .Running, "run", "{}", "", 1020)?
+            store.set_attempt("rf1", 3, 1030)?
+            store.request_cancel("rf1", 1040)?
+            store.transition("rf1", .Failed, "gate_failed", "{}", "boom", 1050)?
+
+            store.retry_failed_task("rf1", 2000)?
+            let .Some(t) = store.get_task("rf1")? else { assert false }
+            assert t.status == "queued"
+            assert t.attempt == 0
+            assert !t.cancel_requested
+            assert t.active_pid == 0
+            assert t.blocked_until_ms == 0
+            assert t.finished_at_ms.is_none()
+            assert t.error.is_empty()
+            assert t.prompt == "fix it"
+            assert t.repo == "/repo"
+            assert t.base_commit == "base123"
+            assert t.branch == "zero/rf1"
+            assert t.worktree == "/wt/rf1"
+            assert t.max_attempts == 3
+
+            let evs = store.get_events("rf1")?
+            let saw_retried = false
+            for ev in evs {
+                if ev.kind == "retried" { saw_retried = true }
+            }
+            assert saw_retried
+        }
+    }
+}
+
+test "lesson proposals, marker promotion, idempotence, and validation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zero-promote-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let repo = std.path.join(root, "repo")
+        let data = std.path.join(root, "data")
+        let adir = std.path.join(root, "artifacts")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.Fs.make_dir_all(adir)?
+        sh_ok(repo, "git init -b main && git config user.email t@e && git config user.name test")?
+        let repo_real = resolve_repo_root(repo)?
+        let rhash = repo_hash8(repo_real)
+
+        // Pure helper: excludes lessons already in AGENTS.md (normalized).
+        let ls = Vec.new<str>()
+        ls.push("Always run make test")
+        ls.push("Keep edits minimal")
+        let prop_pure = build_proposed_lessons_md(ls, "Rule:\n  always   run make   test\n")
+        assert !prop_pure.contains("Always run make test")
+        assert prop_pure.contains("- Keep edits minimal")
+
+        // Marker insert + replace preserves surrounding text and is idempotent.
+        let inserted = merge_lesson_markers("# Guide\nTop\n", "- Lesson A\n")?
+        assert inserted.contains("# Guide\nTop\n")
+        assert inserted.contains(LESSON_MARKER_START)
+        assert inserted.contains("- Lesson A")
+        assert inserted.contains(LESSON_MARKER_END)
+        let with_tail = "$inserted\nFooter\n"
+        let replaced = merge_lesson_markers(with_tail, "- Lesson B\n")?
+        assert replaced.starts_with("# Guide\nTop\n")
+        assert replaced.contains("- Lesson B")
+        assert !replaced.contains("- Lesson A")
+        assert replaced.ends_with("Footer\n")
+        assert merge_lesson_markers(replaced, "- Lesson B\n")? == replaced
+
+        // Reject path traversal and disallowed filenames.
+        assert (try validate_promote_target("../AGENTS.md")).is_err()
+        assert (try validate_promote_target("docs/AGENTS.md")).is_err()
+        assert (try validate_promote_target("README.md")).is_err()
+        assert validate_promote_target("AGENTS.md")? == "AGENTS.md"
+        assert validate_promote_target("SKILL.md")? == "SKILL.md"
+
+        // Missing proposal fails exit 3.
+        let miss = try promote_repo_file_with_data_dir(data, repo_real, "AGENTS.md")
+        assert miss.is_err()
+        if miss is .Err(e) { assert e.code == EXIT_ENV_ERROR }
+
+        // write_retro_and_lesson writes proposed/AGENTS.md without editing repo AGENTS.md.
+        let existing_agents = "# Repo Rules\nKeep commits small.\n"
+        std.sys.write_text(std.path.join(repo_real, "AGENTS.md"), existing_agents)?
+        let store = Store.open(std.path.join(data, "zero.db"))?
+        let lesson_res = try write_retro_and_lesson(
+            mut store, repo_real, rhash, data, adir, "12345678abcd", "review_ready", "repo", 1, "", "", "a.txt | 1 +",
+        )
+        store.close()
+        let _ = lesson_res?
+        assert std.sys.Fs.read_text(std.path.join(repo_real, "AGENTS.md"))? == existing_agents
+        let prop_agents = repo_proposed_path(data, rhash, "AGENTS.md")
+        assert std.sys.Fs.exists(prop_agents)?
+        assert std.sys.Fs.read_text(prop_agents)?.contains("[12345678]")
+
+        // First promote merges into markers and clears proposal.
+        let _ = promote_repo_file_with_data_dir(data, repo_real, "AGENTS.md")?
+        let after_agents = std.sys.Fs.read_text(std.path.join(repo_real, "AGENTS.md"))?
+        assert after_agents.contains("# Repo Rules\nKeep commits small.")
+        assert after_agents.contains(LESSON_MARKER_START)
+        assert after_agents.contains("[12345678]")
+        assert std.sys.Fs.read_text(prop_agents)?.trim().is_empty()
+
+        // Second promote is a no-op on AGENTS.md (fails exit 3 because proposal is cleared).
+        let second = try promote_repo_file_with_data_dir(data, repo_real, "AGENTS.md")
+        assert second.is_err()
+        if second is .Err(e) { assert e.code == EXIT_ENV_ERROR }
+        assert std.sys.Fs.read_text(std.path.join(repo_real, "AGENTS.md"))? == after_agents
+
+        // SKILL.md target created when absent.
+        let prop_skill = repo_proposed_path(data, rhash, "SKILL.md")
+        std.sys.Fs.make_dir_all(std.path.parent(prop_skill) catch { NotFound { .. } => fail env_err("bad path") })?
+        std.sys.write_text(prop_skill, "- Skill lesson\n")?
+        let _ = promote_repo_file_with_data_dir(data, repo_real, "SKILL.md")?
+        let skill_txt = std.sys.Fs.read_text(std.path.join(repo_real, "SKILL.md"))?
+        assert skill_txt.contains(LESSON_MARKER_START)
+        assert skill_txt.contains("- Skill lesson")
+        assert std.sys.Fs.read_text(prop_skill)?.trim().is_empty()
+    }
+}
+
+test "ntfy config validation and secret redaction" {
+    let valid_yaml = """
+ntfy:
+  url: "https://ntfy.sh/"
+  topic: "zero_Topic-123"
+"""
+    let cfg = parse_zero_config(valid_yaml, "/tmp/data")?
+    assert cfg.ntfy_url == "https://ntfy.sh"
+    assert cfg.ntfy_topic.eq_str("zero_Topic-123")
+    assert std.text.show(cfg.ntfy_topic) == "<REDACTED>"
+    assert format_ntfy_message("0123456789abcdef", "review_ready", "Zero") == "zero: task 01234567 review_ready (Zero)"
+
+    let missing_topic = "ntfy:\n  url: https://ntfy.sh\n"
+    assert (try parse_zero_config(missing_topic, "/tmp/data")).is_err()
+    let missing_url = "ntfy:\n  topic: abc123\n"
+    assert (try parse_zero_config(missing_url, "/tmp/data")).is_err()
+    let bad_scheme = "ntfy:\n  url: ftp://ntfy.sh\n  topic: abc123\n"
+    assert (try parse_zero_config(bad_scheme, "/tmp/data")).is_err()
+    let bad_topic = try parse_zero_config("ntfy:\n  url: https://ntfy.sh\n  topic: \"super_secret bad!\"\n", "/tmp/data")
+    assert bad_topic.is_err()
+    if bad_topic is .Err(e) {
+        assert e.code == EXIT_ENV_ERROR
+        assert !e.msg.contains("super_secret")
+    }
+}
+
+test "ntfy trigger matrix, exact body, failure handling, and secret scrubbing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zero-ntfy-")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "zero.db")
+        let store = Store.open(db_path)?
+        defer store.close()
+        store.create_task("abcdef0123456789", "/r", "11112222", "secret prompt text", "main", "s", "zero/t", "/wt", 2, 1000)?
+        let topic = "privTopic_99"
+        let cfg = ZeroConfig {
+            data_dir: tmp.path().clone(),
+            default_workers: default_workers(),
+            worker_timeout_sec: 60,
+            task_timeout_sec: 120,
+            opencode_model: "",
+            agy_model: "",
+            api_port: 7777,
+            api_token: std.Redacted.new(""),
+            ntfy_url: "https://ntfy.example",
+            ntfy_topic: std.Redacted.new(topic.clone()),
+        }
+
+        // 200 OK path + non-trigger states send nothing.
+        let stub_ok = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Url { url: "https://ntfy.example/$topic" }, 200, "ok"))
+        provide { http.Client.Stub(move stub_ok) } {
+            let non_triggers = ["queued", "planning", "running", "verifying", "blocked", "cancelled", "approved", "rejected"]
+            for st in non_triggers {
+                send_ntfy_if_configured(mut store, cfg, "abcdef0123456789", st, "Zero")
+            }
+            assert http.ClientStubCtrl.request_count() == 0
+
+            send_ntfy_if_configured(mut store, cfg, "abcdef0123456789", "review_ready", "Zero")
+            send_ntfy_if_configured(mut store, cfg, "abcdef0123456789", "failed", "Zero")
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 2
+            assert reqs[0].method == http.Method.Post
+            assert reqs[0].url == "https://ntfy.example/$topic"
+            let body0 = match reqs[0].body {
+                .Text { data } => data,
+                _ => "",
+            }
+            let body1 = match reqs[1].body {
+                .Text { data } => data,
+                _ => "",
+            }
+            assert body0 == "zero: task abcdef01 review_ready (Zero)"
+            assert body1 == "zero: task abcdef01 failed (Zero)"
+            assert !body0.contains("secret prompt")
+        }
+
+        // Transport failure records ntfy_error without leaking topic secret or changing status.
+        let stub_err = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.err(http.Method.Post, http.StubMatch.Any, http.RequestError.Transport { detail: "boom https://ntfy.example/$topic" }))
+        provide { http.Client.Stub(move stub_err) } {
+            send_ntfy_if_configured(mut store, cfg, "abcdef0123456789", "failed", "Zero")
+        }
+        let .Some(t_after) = store.get_task("abcdef0123456789")? else { assert false }
+        assert t_after.status == "queued"
+        let evs = store.get_events("abcdef0123456789")?
+        let sent_count: u64 = 0
+        let err_count: u64 = 0
+        for ev in evs {
+            assert !ev.data_json.contains(topic)
+            if ev.kind == "ntfy_sent" { sent_count += 1 }
+            if ev.kind == "ntfy_error" { err_count += 1 }
+        }
+        assert sent_count == 2
+        assert err_count == 1
     }
 }
