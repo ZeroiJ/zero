@@ -219,6 +219,10 @@ pub fn build_bwrap_args_env(
     args.push("/tmp")
     args.push("--tmpfs")
     args.push(home.clone())
+    args.push("--unshare-pid")
+    args.push("--unshare-ipc")
+    args.push("--unshare-uts")
+    args.push("--die-with-parent")
 
     let local_dir = std.path.join(home, ".local")
     let local_bin = std.path.join(local_dir, "bin")

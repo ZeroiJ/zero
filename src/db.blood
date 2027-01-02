@@ -364,7 +364,24 @@ pub fn Store.has_active_for_repo(mut s: Store, repo_hash: str, exclude_id: str) 
     rs.len() > 0
 }
 
-/// Find tasks left in planning/running/verifying from an earlier crash, return their (id, active_pid) pairs after moving them to queued.
+/// Snapshot `(id:active_pid)` pairs for interrupted tasks before clearing DB rows (so callers can signal first).
+pub fn Store.list_interrupted_tasks(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { ZeroError } {
+    let rs = s.db.query(
+        "SELECT id, active_pid FROM tasks WHERE status IN ('planning', 'running', 'verifying');",
+    ) catch { e => fail db_err("list_interrupted_tasks", e) }
+    let out = Vec.new<str>()
+    for i in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        let tid = val_str(row, 0).clone()
+        let pid = val_i64(row, 1)
+        out.push("$tid:$pid")
+    }
+    out
+}
+
+/// Find tasks left in planning/running/verifying from an earlier crash.
+/// Requeues up to MAX_CONSECUTIVE_INTERRUPTS-1 consecutive interruptions since the last `retried` event;
+/// on the MAX_CONSECUTIVE_INTERRUPTS-th interruption, transitions to `failed` with `crash_loop`.
 pub fn Store.recover_interrupted(mut s: Store, ts_ms: i64) -> Vec<str> needs { std.sys.Fs } fails { ZeroError } {
     let rs = s.db.query(
         "SELECT id, active_pid, status FROM tasks WHERE status IN ('planning', 'running', 'verifying');",
@@ -375,15 +392,30 @@ pub fn Store.recover_interrupted(mut s: Store, ts_ms: i64) -> Vec<str> needs { s
         let tid = val_str(row, 0).clone()
         let pid = val_i64(row, 1)
         let prev = val_str(row, 2).clone()
-        let data = "{\"from\":${json_escape(prev)},\"active_pid\":$pid}"
         let _ = s.db.transaction_immediate() { tx =>
-            let up = Vec.new<bsqlite.OwnedVal>()
-            up.push(bsqlite.OwnedVal.Int(ts_ms))
-            up.push(bsqlite.OwnedVal.text(tid))
-            let _ = tx.exec_params(
-                "UPDATE tasks SET status = 'queued', active_pid = 0, updated_at_ms = ? WHERE id = ?;",
-                up.view_of(),
+            let rp = Vec.new<bsqlite.OwnedVal>()
+            rp.push(bsqlite.OwnedVal.text(tid))
+            let rrows = tx.query_params(
+                "SELECT id FROM task_events WHERE task_id = ? AND kind = 'retried' ORDER BY id DESC LIMIT 1;",
+                rp.view_of(),
             )?
+            let since_id: i64 = match rrows.get(0) {
+                .Some(rr) => val_i64(rr, 0),
+                .None => 0,
+            }
+            let cp = Vec.new<bsqlite.OwnedVal>()
+            cp.push(bsqlite.OwnedVal.text(tid))
+            cp.push(bsqlite.OwnedVal.Int(since_id))
+            let crows = tx.query_params(
+                "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'interrupted' AND id > ?;",
+                cp.view_of(),
+            )?
+            let prior: u64 = match crows.get(0) {
+                .Some(cr) => val_i64(cr, 0).to_u64(),
+                .None => 0,
+            }
+            let count = prior + 1
+            let data = "{\"from\":${json_escape(prev)},\"active_pid\":$pid,\"count\":$count}"
             let ep = Vec.new<bsqlite.OwnedVal>()
             ep.push(bsqlite.OwnedVal.text(tid))
             ep.push(bsqlite.OwnedVal.Int(ts_ms))
@@ -393,6 +425,35 @@ pub fn Store.recover_interrupted(mut s: Store, ts_ms: i64) -> Vec<str> needs { s
                 "INSERT INTO task_events(task_id, ts_ms, kind, data_json) VALUES (?, ?, ?, ?);",
                 ep.view_of(),
             )?
+            if count >= MAX_CONSECUTIVE_INTERRUPTS {
+                let err_msg = "crash loop detected after $count consecutive interruptions"
+                let up = Vec.new<bsqlite.OwnedVal>()
+                up.push(bsqlite.OwnedVal.Int(ts_ms))
+                up.push(bsqlite.OwnedVal.text(err_msg))
+                up.push(bsqlite.OwnedVal.Int(ts_ms))
+                up.push(bsqlite.OwnedVal.text(tid))
+                let _ = tx.exec_params(
+                    "UPDATE tasks SET status = 'failed', active_pid = 0, finished_at_ms = ?, error = ?, updated_at_ms = ? WHERE id = ?;",
+                    up.view_of(),
+                )?
+                let lp = Vec.new<bsqlite.OwnedVal>()
+                lp.push(bsqlite.OwnedVal.text(tid))
+                lp.push(bsqlite.OwnedVal.Int(ts_ms))
+                lp.push(bsqlite.OwnedVal.text("crash_loop"))
+                lp.push(bsqlite.OwnedVal.text("{\"count\":$count,\"error\":${json_escape(err_msg)}}"))
+                let _ = tx.exec_params(
+                    "INSERT INTO task_events(task_id, ts_ms, kind, data_json) VALUES (?, ?, ?, ?);",
+                    lp.view_of(),
+                )?
+            } else {
+                let up = Vec.new<bsqlite.OwnedVal>()
+                up.push(bsqlite.OwnedVal.Int(ts_ms))
+                up.push(bsqlite.OwnedVal.text(tid))
+                let _ = tx.exec_params(
+                    "UPDATE tasks SET status = 'queued', active_pid = 0, updated_at_ms = ? WHERE id = ?;",
+                    up.view_of(),
+                )?
+            }
             ()
         } catch { e => fail db_err("recover_update", e) }
         recovered.push("$tid:$pid")
